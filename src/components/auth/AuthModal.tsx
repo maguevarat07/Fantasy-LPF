@@ -100,6 +100,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
+  const handleDemoSignIn = async () => {
+    if (loading) return;
+    setErrorMsg(null);
+    setLoading(true);
+    try {
+      const result = await authService.signInDemo();
+      if (!result.success || !result.user) {
+        setErrorMsg(result.error || 'No se pudo abrir la cuenta demo.');
+        return;
+      }
+      await onSuccess(result.user);
+    } catch {
+      setErrorMsg('No se pudo abrir la cuenta demo.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-200">
       <div className="w-full max-w-md bg-[#161b22] border border-white/10 rounded-3xl shadow-2xl overflow-hidden flex flex-col text-white relative">
@@ -278,6 +296,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </button>
             </form>
           ) : (
+            <div className="space-y-4">
             <form onSubmit={handleSignInSubmit} className="space-y-4">
               <div>
                 <label className="text-[11px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
@@ -316,6 +335,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <ArrowRight className="w-4 h-4" />
               </button>
             </form>
+            <div className="border-t border-white/10 pt-4 text-center">
+              <button type="button" onClick={handleDemoSignIn} disabled={loading}
+                className="w-full min-h-11 rounded-xl border border-emerald-400/50 bg-emerald-400/10 px-4 py-2.5 text-sm font-bold text-emerald-300 hover:bg-emerald-400/20 disabled:opacity-50">
+                {loading ? 'Abriendo demo...' : 'Entrar con cuenta demo'}
+              </button>
+              <p className="mt-2 text-xs text-zinc-400">Explora una plantilla completa y una liga. Solo lectura.</p>
+            </div>
+            </div>
           )}
 
         </div>

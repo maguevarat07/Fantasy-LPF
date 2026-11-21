@@ -306,6 +306,50 @@ describe('Fantasy LPF backend', () => {
     await request(app).post('/api/auth/login').send({ email: '@ana', password: 'new secure battery staple' }).expect(200);
   });
 
+  it('abre la cuenta demo completa y bloquea todas sus escrituras', async () => {
+    const db = testDatabase();
+    const setupApp = createApp({ db, secureCookies: false, demoUserId: '' });
+    await request(setupApp).post('/api/auth/demo').expect(404);
+    const owner = request.agent(setupApp);
+    const registration = await owner.post('/api/auth/register').send({
+      email: 'demo@example.com', username: 'fantasy_demo',
+      password: 'correct horse battery staple', managerName: 'Mánager Demo',
+    }).expect(201);
+    const demoUserId = registration.body.user.id as string;
+    await owner.post('/api/onboarding').send(onboarding('Fantasy Demo')).expect(201);
+    const league = await owner.post('/api/leagues').send({
+      tournamentId: 'apertura-2026', name: 'Liga Demo',
+    }).expect(201);
+
+    const app = createApp({ db, secureCookies: false, demoUserId });
+    const viewer = request.agent(app);
+    const login = await viewer.post('/api/auth/demo').expect(200);
+    expect(login.body.user).toMatchObject({ id: demoUserId, isDemo: true });
+    expect(login.headers['set-cookie'][0]).toContain('HttpOnly');
+    expect((await viewer.get('/api/team?tournamentId=apertura-2026').expect(200)).body.team.squad).toHaveLength(15);
+    expect((await viewer.get('/api/leagues?tournamentId=apertura-2026').expect(200)).body.leagues)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ id: league.body.league.id })]));
+    expect((await viewer.get('/api/me').expect(200)).body.user.isDemo).toBe(true);
+
+    for (const [method, path, body] of [
+      ['post', '/api/auth/change-password', { currentPassword: 'correct horse battery staple', newPassword: 'different secure password' }],
+      ['patch', '/api/profile', { managerName: 'Alterado' }],
+      ['put', '/api/team/lineup', onboarding('Alterado')],
+      ['post', '/api/leagues', { tournamentId: 'apertura-2026', name: 'Otra liga' }],
+      ['post', '/api/transfers', { tournamentId: 'apertura-2026', gameweekId: 'gw-1', items: [] }],
+    ] as const) {
+      const response = await viewer[method](path).send(body).expect(403);
+      expect(response.body.error.code).toBe('DEMO_READ_ONLY');
+    }
+    await viewer.post('/api/auth/logout').expect(204);
+    await viewer.get('/api/me').expect(401);
+    expect((db.prepare('SELECT name FROM fantasy_teams WHERE user_id=?').get(demoUserId) as { name: string }).name)
+      .toBe('Fantasy Demo');
+    db.prepare("INSERT INTO admin_user_roles(user_id,role,granted_by) VALUES (?,'ADMIN','test')").run(demoUserId);
+    const promoted = await request(app).post('/api/auth/demo').expect(503);
+    expect(promoted.body.error.code).toBe('DEMO_UNAVAILABLE');
+  });
+
   it('guarda y recupera el borrador de onboarding por usuario', async () => {
     const app = createApp({ db: testDatabase(), secureCookies: false });
     const agent = request.agent(app);

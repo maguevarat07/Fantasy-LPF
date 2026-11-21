@@ -527,6 +527,11 @@ export default function App() {
 
       {/* Main Screen Content */}
       <main className="flex-1 w-full max-w-2xl mx-auto pt-16 flex flex-col">
+        {currentUser.isDemo && (
+          <div className="mx-4 mt-3 rounded-lg border border-emerald-400/30 bg-emerald-400/10 px-3 py-2 text-center text-xs font-semibold text-emerald-200">
+            Cuenta demo · Solo lectura. Crea tu propia cuenta para jugar.
+          </div>
+        )}
         {/* Dynamic Views */}
         {currentTab === 'equipo' && (
           <EquipoView

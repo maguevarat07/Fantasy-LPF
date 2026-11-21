@@ -12,6 +12,7 @@ export interface AuthUser {
   province?: string;
   phone?: string;
   onboardingCompleted?: boolean;
+  isDemo?: boolean;
 }
 
 type AuthResult = { success: boolean; user?: AuthUser; error?: string };
@@ -21,6 +22,7 @@ type ApiUser = {
   email: string;
   username: string;
   createdAt: string;
+  isDemo?: boolean;
   profile: {
     managerName: string;
     province: string;
@@ -36,6 +38,7 @@ function toAuthUser(user: ApiUser): AuthUser {
     email: user.email,
     username: user.username,
     createdAt: user.createdAt,
+    isDemo: user.isDemo,
     name: user.profile.managerName,
     managerName: user.profile.managerName,
     favoriteClubId: user.profile.favoriteClubId ?? undefined,
@@ -89,6 +92,16 @@ class AuthService {
       return { success: true, user: this.currentUser };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : 'No se pudo iniciar sesión.' };
+    }
+  }
+
+  async signInDemo(): Promise<AuthResult> {
+    try {
+      const result = await api<{ user: ApiUser }>('/auth/demo', { method: 'POST' });
+      this.currentUser = toAuthUser(result.user);
+      return { success: true, user: this.currentUser };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : 'No se pudo abrir la cuenta demo.' };
     }
   }
 

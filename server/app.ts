@@ -157,6 +157,7 @@ export interface CreateAppOptions {
   dbPath?: string;
   secureCookies?: boolean;
   sessionDays?: number;
+  demoUserId?: string;
 }
 
 function now(): string {
@@ -201,7 +202,7 @@ function clearSessionCookie(res: Response, secure: boolean): void {
   res.clearCookie(SESSION_COOKIE, { httpOnly: true, secure, sameSite: 'lax', path: '/' });
 }
 
-function authMiddleware(authDb: ApplicationDatabase, userDb: ApplicationDatabase) {
+function authMiddleware(authDb: ApplicationDatabase, userDb: ApplicationDatabase, demoUserId?: string) {
   return async (req: AuthenticatedRequest, _res: Response, next: NextFunction): Promise<void> => {
     const rawToken = req.cookies?.[SESSION_COOKIE];
     if (typeof rawToken !== 'string' || rawToken.length < 20) return next(new ApiError(401, 'UNAUTHENTICATED', 'Debes iniciar sesión.'));
@@ -210,6 +211,9 @@ function authMiddleware(authDb: ApplicationDatabase, userDb: ApplicationDatabase
       WHERE token_hash = ? AND expires_at > ?
     `).get(tokenHash(rawToken), now()) as { id: string; user_id: string } | undefined;
     if (!session) return next(new ApiError(401, 'UNAUTHENTICATED', 'La sesión no existe o expiró.'));
+    if (demoUserId && session.user_id === demoUserId && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+      return next(new ApiError(403, 'DEMO_READ_ONLY', 'La cuenta demo es de solo lectura. Crea tu propia cuenta para jugar.'));
+    }
     req.auth = { userId: session.user_id, sessionId: session.id };
     await authDb.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(now(), session.id);
     userDb.withUser(session.user_id, () => next());
@@ -221,7 +225,7 @@ function requireUser(req: AuthenticatedRequest): { userId: string; sessionId: st
   return req.auth;
 }
 
-async function getMe(db: ApplicationDatabase, userId: string): Promise<unknown> {
+async function getMe(db: ApplicationDatabase, userId: string, demoUserId?: string): Promise<unknown> {
   const row = await db.prepare(`
     SELECT u.id, u.email, u.username, u.created_at,
       p.manager_name, p.province, p.favorite_club_id, p.avatar_url, p.phone,
@@ -234,6 +238,7 @@ async function getMe(db: ApplicationDatabase, userId: string): Promise<unknown> 
     email: row.email,
     username: row.username,
     createdAt: row.created_at,
+    isDemo: Boolean(demoUserId && userId === demoUserId),
     profile: {
       managerName: row.manager_name,
       phone: row.phone,
@@ -426,6 +431,10 @@ export function createApp(options: CreateAppOptions = {}) {
   const postgresRls = Boolean(options.postgresDb);
   const secureCookies = options.secureCookies ?? process.env.NODE_ENV === 'production';
   const sessionDays = options.sessionDays ?? SESSION_DAYS;
+  const demoUserId = options.demoUserId ?? process.env.DEMO_ACCOUNT_USER_ID?.trim();
+  if (demoUserId && !z.string().uuid().safeParse(demoUserId).success) {
+    throw new Error('DEMO_ACCOUNT_USER_ID debe ser un UUID válido.');
+  }
   const app = express();
   app.disable('x-powered-by');
   // 8mb accommodates a base64-encoded profile photo upload (client caps raw files at 5MB).
@@ -658,7 +667,7 @@ export function createApp(options: CreateAppOptions = {}) {
         return issueSession(authDb, userId, sessionDays);
       })();
       setSessionCookie(res, session.token, session.expiresAt, secureCookies);
-      res.status(201).json({ success: true, user: await getMe(authDb, userId) });
+      res.status(201).json({ success: true, user: await getMe(authDb, userId, demoUserId) });
     } catch (error) { next(error); }
   });
 
@@ -674,7 +683,29 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       const session = await issueSession(authDb, user.id, sessionDays);
       setSessionCookie(res, session.token, session.expiresAt, secureCookies);
-      res.json({ success: true, user: await getMe(authDb, user.id) });
+      res.json({ success: true, user: await getMe(authDb, user.id, demoUserId) });
+    } catch (error) { next(error); }
+  });
+
+  app.post('/api/auth/demo', authRateLimit, async (_req, res, next) => {
+    try {
+      if (!demoUserId) throw new ApiError(404, 'DEMO_DISABLED', 'La cuenta demo no está disponible.');
+      const demo = await authDb.prepare(`SELECT u.id FROM users u
+        WHERE u.id = ? AND NOT EXISTS (
+          SELECT 1 FROM admin_user_roles ar WHERE ar.user_id = u.id AND ar.role IN ('ADMIN', 'SUPER_ADMIN')
+        )`).get(demoUserId);
+      if (!demo) throw new ApiError(503, 'DEMO_UNAVAILABLE', 'La cuenta demo no está disponible.');
+      const ready = await authDb.prepare(`SELECT ft.id FROM fantasy_teams ft
+        WHERE ft.user_id = ?
+          AND (SELECT count(*) FROM squad_players sp WHERE sp.fantasy_team_id = ft.id) = 15
+          AND EXISTS (SELECT 1 FROM lineups l WHERE l.fantasy_team_id = ft.id)
+          AND EXISTS (SELECT 1 FROM league_memberships lm WHERE lm.fantasy_team_id = ft.id)
+        LIMIT 1`).get(demoUserId);
+      if (!ready) throw new ApiError(503, 'DEMO_INCOMPLETE', 'La plantilla demo todavía no está lista.');
+      const session = await issueSession(authDb, demoUserId, 1 / 24);
+      setSessionCookie(res, session.token, session.expiresAt, secureCookies);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, user: await getMe(authDb, demoUserId, demoUserId) });
     } catch (error) { next(error); }
   });
 
@@ -687,7 +718,7 @@ export function createApp(options: CreateAppOptions = {}) {
     } catch (error) { next(error); }
   });
 
-  const authenticated = authMiddleware(authDb, db);
+  const authenticated = authMiddleware(authDb, db, demoUserId);
   // Never route administrative reads through the privileged normal API login.
   // PostgreSQL tests without an isolated admin login leave these routes closed.
   if (!postgresRls || options.adminPostgresDb) {
@@ -701,7 +732,7 @@ export function createApp(options: CreateAppOptions = {}) {
   }
 
   app.get('/api/me', authenticated, async (req: AuthenticatedRequest, res, next) => {
-    try { res.json({ success: true, user: await getMe(db, requireUser(req).userId) }); } catch (error) { next(error); }
+    try { res.json({ success: true, user: await getMe(db, requireUser(req).userId, demoUserId) }); } catch (error) { next(error); }
   });
 
   app.post('/api/auth/change-password', authenticated, async (req: AuthenticatedRequest, res, next) => {
@@ -723,7 +754,7 @@ export function createApp(options: CreateAppOptions = {}) {
   });
 
   app.get('/api/auth/session', authenticated, async (req: AuthenticatedRequest, res, next) => {
-    try { res.json({ success: true, user: await getMe(db, requireUser(req).userId) }); } catch (error) { next(error); }
+    try { res.json({ success: true, user: await getMe(db, requireUser(req).userId, demoUserId) }); } catch (error) { next(error); }
   });
 
   app.get('/api/onboarding/draft', authenticated, async (req: AuthenticatedRequest, res, next) => {
@@ -827,7 +858,7 @@ export function createApp(options: CreateAppOptions = {}) {
         if (input.teamName && input.tournamentId) await db.prepare(`UPDATE fantasy_teams SET name = ?, updated_at = ?
           WHERE user_id = ? AND tournament_id = ?`).run(input.teamName, now(), userId, input.tournamentId);
       })();
-      res.json({ success: true, user: await getMe(db, userId) });
+      res.json({ success: true, user: await getMe(db, userId, demoUserId) });
     } catch (error) { next(error); }
   });
 
