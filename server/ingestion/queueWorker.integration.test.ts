@@ -19,6 +19,7 @@ let admin: Sql;
 let db: PostgresDatabase;
 let queueCreated = false;
 let cronCreated = false;
+let hasCron = false;
 
 function report(): Promise<SyncReport> {
   const now = new Date().toISOString();
@@ -67,7 +68,10 @@ describe.skipIf(!testUrl)('Supabase Cron + Basic Queue QA aislados', () => {
     await db.execute(`grant usage on schema "${schema}" to fantasy_lpf_app`);
     const extensions = await db.query<{ extname: string }>(
       "select extname from pg_extension where extname in ('pgmq','pg_cron')");
-    expect(extensions.map(value => value.extname).sort()).toEqual(['pg_cron', 'pgmq']);
+    const installed = extensions.map(value => value.extname);
+    expect(installed).toContain('pgmq');
+    hasCron = installed.includes('pg_cron');
+    if (process.env.POSTGRES_TEST_ALLOW_NO_CRON !== 'true') expect(hasCron).toBe(true);
     const migration = (await readFile('supabase/migrations/202609200001_pipeline_queue.sql', 'utf8'))
       .replaceAll('fantasy_pipeline', queue)
       .replaceAll('public.', `"${schema}".`)
@@ -97,11 +101,10 @@ describe.skipIf(!testUrl)('Supabase Cron + Basic Queue QA aislados', () => {
     if (admin) { await admin.unsafe(`drop schema if exists "${schema}" cascade`); await admin.end({ timeout: 5 }); }
   }, 30_000);
 
-  it('Cron encola y el consumidor avanza hasta PRICED sin tocar public', async () => {
-    const message: PipelineQueueMessage = { runId, tournamentId: 'apertura-2026', gameweekId: 'gw-1',
-      stage: 'INGEST', cursor: { entity: 0, observation: 0 }, attempt: 0,
-      createdAt: new Date().toISOString() };
-    const command = `select "${schema}".dispatch_${queue}_message()`;
+  const command = `select "${schema}".dispatch_${queue}_message()`;
+
+  it('Cron despacha a PGMQ sin intervención manual', async ({ skip }) => {
+    skip(!hasCron, 'pg_cron no está disponible en este PostgreSQL temporal');
     await db.query('select cron.schedule($1,$2,$3)', [job, '* * * * *', command]);
     cronCreated = true;
     const deadline = Date.now() + 90_000;
@@ -117,6 +120,15 @@ describe.skipIf(!testUrl)('Supabase Cron + Basic Queue QA aislados', () => {
     expect(cronRun?.status).toBe('succeeded');
     await db.query('select cron.unschedule($1)', [job]);
     cronCreated = false;
+    const queued = await db.one<{ msg_id: string }>(`select msg_id from pgmq.q_${queue}`);
+    await db.query('select pgmq.delete($1,$2::bigint)', [queue, queued.msg_id]);
+  }, 110_000);
+
+  it('el dispatcher encola y el consumidor avanza hasta PRICED sin tocar public', async () => {
+    const message: PipelineQueueMessage = { runId, tournamentId: 'apertura-2026', gameweekId: 'gw-1',
+      stage: 'INGEST', cursor: { entity: 0, observation: 0 }, attempt: 0,
+      createdAt: new Date().toISOString() };
+    await db.query(command);
     const stages: string[] = [];
     for (let i = 0; i < 8; i += 1) {
       const result = await consumePipelineQueueMessage(db, queue,
@@ -149,6 +161,30 @@ describe.skipIf(!testUrl)('Supabase Cron + Basic Queue QA aislados', () => {
       await tx.query(`select * from pgmq.q_${queue}`);
     })).rejects.toThrow();
   }, 150_000);
+
+  it('archiva mensajes inválidos y de runs ausentes sin impedir el siguiente trabajo', async () => {
+    const valid: PipelineQueueMessage = { runId, tournamentId: 'apertura-2026', gameweekId: 'gw-1',
+      stage: 'INGEST', cursor: { entity: 0, observation: 0 }, attempt: 0,
+      createdAt: new Date().toISOString() };
+    const messages = ['invalid', { ...valid, runId: 'qa-missing-run' }, valid];
+    for (const message of messages) {
+      await db.query('select pgmq.send($1::text,$2::jsonb,0::integer)', [queue, JSON.stringify(message)]);
+    }
+    const originals = await db.query<{ msg_id: string; body: string }>(
+      `select msg_id, message::text as body from pgmq.q_${queue} order by msg_id limit 2`);
+    const archivedBad = await consumePipelineQueueMessage(db, queue);
+    const archivedMissing = await consumePipelineQueueMessage(db, queue);
+    const processed = await consumePipelineQueueMessage(db, queue);
+    expect(archivedBad).toMatchObject({ archived: true, discardReason: 'INVALID_MESSAGE' });
+    expect(archivedMissing).toMatchObject({ archived: true, discardReason: 'RUN_NOT_FOUND', runId: 'qa-missing-run' });
+    expect(processed).toMatchObject({ archived: true, stage: 'PRICED', runId });
+    for (const { msg_id, body } of originals) {
+      const archived = await db.one<{ body: string }>(
+        `select message::text as body from pgmq.a_${queue} where msg_id=$1::bigint`, [msg_id]);
+      expect(archived.body).toBe(body);
+    }
+    expect((await db.one<{ n: number }>(`select count(*)::int as n from pgmq.q_${queue}`)).n).toBe(0);
+  }, 30_000);
 
   it('la visibilidad impide entrega concurrente y permite redelivery tras el timeout', async () => {
     const payload = { runId, tournamentId: 'apertura-2026', gameweekId: 'gw-1',

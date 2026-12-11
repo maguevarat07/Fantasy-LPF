@@ -17,7 +17,8 @@ import {
 } from './teamRules.js';
 import { ownershipPriceQuote } from './marketEconomy.js';
 import { moneyCents, nullableMoneyCents } from './money.js';
-import { consumeAdminRateLimit, mountAdminRoutes } from './admin.js';
+import { mountAdminRoutes } from './admin.js';
+import { consumeRateLimit } from './rateLimit.js';
 
 const SESSION_COOKIE = 'fantasy_lpf_session';
 const SESSION_DAYS = 30;
@@ -154,6 +155,7 @@ export interface CreateAppOptions {
   db?: SqliteDatabase;
   postgresDb?: PostgresDatabase;
   adminPostgresDb?: PostgresDatabase;
+  getAdminPostgresDb?: () => PostgresDatabase;
   dbPath?: string;
   secureCookies?: boolean;
   sessionDays?: number;
@@ -295,7 +297,9 @@ function serializeGameweek(row: Record<string, unknown> | undefined): unknown {
 
 async function serializeTeam(db: ApplicationDatabase, team: Record<string, unknown>, gameweekId?: string): Promise<unknown> {
   const squad = await db.prepare(`
-    SELECT p.id, p.name, p.club_id AS clubId, p.position,
+    SELECT p.id, p.name, p.display_name AS displayName, p.club_id AS clubId, p.position,
+      p.image_url AS imageUrl, p.shirt_number AS shirtNumber, c.name AS clubName, c.code AS clubCode,
+      CASE WHEN p.active AND tp.active THEN p.status ELSE 'INACTIVE' END AS status,
       sp.purchase_price_cents AS purchasePriceCents,
       sp.purchase_gameweek_id AS purchaseGameweekId,
       tp.price_cents AS currentPriceCents,
@@ -303,6 +307,7 @@ async function serializeTeam(db: ApplicationDatabase, team: Record<string, unkno
     FROM squad_players sp
     JOIN players p ON p.id = sp.player_id
     JOIN tournament_players tp ON tp.player_id = p.id AND tp.tournament_id = ?
+    LEFT JOIN clubs c ON c.id = p.club_id
     WHERE sp.fantasy_team_id = ? ORDER BY p.position, p.name
   `).all(team.tournament_id, team.id) as Array<Record<string, unknown>>;
   const squadWithEconomy = squad.map(player => ({
@@ -409,6 +414,43 @@ async function replaceLineup(db: ApplicationDatabase, teamId: string, input: z.i
   for (const [slot, playerId] of input.bench.entries()) await insert.run(teamId, input.gameweekId, playerId, 'BENCH', slot);
 }
 
+async function lineupAfterTransfers(
+  db: ApplicationDatabase, teamId: string, tournamentId: string, gameweekId: string,
+  items: z.infer<typeof transferSchema>['items'],
+): Promise<z.infer<typeof lineupSchema>> {
+  const saved = await db.prepare(`SELECT l.*, gw.week_number
+    FROM lineups l JOIN gameweeks gw ON gw.id = l.gameweek_id
+    WHERE l.fantasy_team_id = ? AND gw.tournament_id = ?
+      AND gw.week_number <= (SELECT week_number FROM gameweeks WHERE id = ?)
+    ORDER BY gw.week_number DESC LIMIT 1`).get(teamId, tournamentId, gameweekId);
+  if (!saved) throw new TeamRuleError('Guarda una alineación antes de confirmar fichajes para esta jornada.');
+  const slots = await db.prepare(`SELECT player_id, role FROM lineup_players
+    WHERE fantasy_team_id = ? AND gameweek_id = ? ORDER BY slot`).all(teamId, saved.gameweek_id);
+  const lineup = {
+    tournamentId, gameweekId, formation: String(saved.formation),
+    starters: slots.filter(slot => slot.role === 'STARTER').map(slot => String(slot.player_id)),
+    bench: slots.filter(slot => slot.role === 'BENCH').map(slot => String(slot.player_id)),
+    captainId: String(saved.captain_player_id), viceCaptainId: String(saved.vice_captain_player_id),
+  };
+  // Replay swaps made by older versions that did not save a lineup for the target week.
+  const previousSwaps = saved.gameweek_id === gameweekId ? [] : await db.prepare(`SELECT ti.player_out_id, ti.player_in_id
+    FROM transfers t JOIN transfer_items ti ON ti.transfer_id = t.id JOIN gameweeks gw ON gw.id = t.gameweek_id
+    WHERE t.fantasy_team_id = ? AND t.status = 'CONFIRMED' AND gw.week_number > ?
+      AND gw.week_number <= (SELECT week_number FROM gameweeks WHERE id = ?)
+    ORDER BY gw.week_number, t.created_at, t.id`).all(teamId, saved.week_number, gameweekId);
+  const swaps = [...previousSwaps.map(row => ({
+    playerOutId: String(row.player_out_id), playerInId: String(row.player_in_id),
+  })), ...items];
+  for (const { playerOutId, playerInId } of swaps) {
+    const replace = (id: string) => id === playerOutId ? playerInId : id;
+    lineup.starters = lineup.starters.map(replace);
+    lineup.bench = lineup.bench.map(replace);
+    lineup.captainId = replace(lineup.captainId);
+    lineup.viceCaptainId = replace(lineup.viceCaptainId);
+  }
+  return lineup;
+}
+
 async function uniqueLeagueCode(db: ApplicationDatabase, postgresRls: boolean): Promise<string> {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   for (let attempt = 0; attempt < 30; attempt += 1) {
@@ -496,9 +538,9 @@ export function createApp(options: CreateAppOptions = {}) {
     try {
       const identifier = String(req.body?.email ?? req.body?.username ?? '').toLowerCase().slice(0, 254);
       const ip = req.ip || req.socket.remoteAddress || 'unknown';
-      const perIp = await consumeAdminRateLimit(authDb, `auth-ip:${ip}`, 300, 15);
-      const perAccount = await consumeAdminRateLimit(authDb, `auth-account:${identifier}:${ip}`, 10, 15);
-      const distributed = await consumeAdminRateLimit(authDb, `auth-identifier:${identifier}`, 30, 15);
+      const perIp = await consumeRateLimit(authDb, 'auth_rate_limits', `auth-ip:${ip}`, 300, 15);
+      const perAccount = await consumeRateLimit(authDb, 'auth_rate_limits', `auth-account:${identifier}:${ip}`, 10, 15);
+      const distributed = await consumeRateLimit(authDb, 'auth_rate_limits', `auth-identifier:${identifier}`, 30, 15);
       if (!perIp || !perAccount || !distributed) return res.status(429).json({ error: {
         code: 'RATE_LIMITED', message: 'Demasiados intentos. Intenta nuevamente en unos minutos.' } });
       next();
@@ -560,13 +602,17 @@ export function createApp(options: CreateAppOptions = {}) {
           SELECT player_id, SUM(goals) AS goals,
             SUM(CASE WHEN assist_status IN ('CONFIRMED', 'CORRECTED') THEN assists ELSE 0 END) AS assists,
             SUM(yellow_cards) AS yellow_cards, SUM(red_cards) AS red_cards,
-            SUM(own_goals) AS own_goals, COUNT(DISTINCT match_id) AS matches_played
-          FROM player_match_stats GROUP BY player_id
+            SUM(own_goals) AS own_goals, COUNT(DISTINCT s.match_id) AS matches_played
+          FROM player_match_stats s JOIN matches m ON m.id = s.match_id
+          JOIN gameweeks gw ON gw.id = m.gameweek_id
+          WHERE gw.tournament_id = ? GROUP BY s.player_id
         ) stat ON stat.player_id = p.id
         LEFT JOIN (
           SELECT player_id, SUM(total_points) AS total_points, AVG(total_points) AS recent_form,
             SUM(CASE WHEN clean_sheet_points > 0 THEN 1 ELSE 0 END) AS clean_sheets
-          FROM player_fantasy_points GROUP BY player_id
+          FROM player_fantasy_points pfp JOIN matches m ON m.id = pfp.match_id AND m.gameweek_id = pfp.gameweek_id
+          JOIN gameweeks gw ON gw.id = pfp.gameweek_id
+          WHERE gw.tournament_id = ? GROUP BY pfp.player_id
         ) points ON points.player_id = p.id
         LEFT JOIN player_price_history latestPrice
           ON latestPrice.tournament_id = tp.tournament_id
@@ -574,13 +620,15 @@ export function createApp(options: CreateAppOptions = {}) {
           AND latestPrice.gameweek_id = tp.last_calculated_gameweek_id
           AND latestPrice.formula_version = tp.pricing_version
         LEFT JOIN (
-          SELECT player_id, SUM(total_points) AS last_gw_points FROM player_fantasy_points
-          WHERE gameweek_id = (
+          SELECT pfp.player_id, SUM(pfp.total_points) AS last_gw_points FROM player_fantasy_points pfp
+          JOIN matches m ON m.id = pfp.match_id AND m.gameweek_id = pfp.gameweek_id
+          WHERE pfp.gameweek_id = (
             SELECT id FROM gameweeks WHERE tournament_id = ? AND status = 'FINISHED'
             ORDER BY week_number DESC LIMIT 1
-          ) GROUP BY player_id
+          ) GROUP BY pfp.player_id
         ) last_week ON last_week.player_id = p.id
-        WHERE tp.tournament_id = ? AND tp.active = TRUE AND p.active = TRUE ORDER BY p.name`).all(record.id, record.id);
+        WHERE tp.tournament_id = ? AND tp.active = TRUE AND p.active = TRUE ORDER BY p.name`)
+        .all(record.id, record.id, record.id, record.id);
       const historyRows = await db.prepare(`SELECT pph.player_id AS playerId,
           pph.gameweek_id AS gameweekId, gw.name AS gameweekName,
           pph.current_price_cents AS priceCents, pph.change_cents AS changeCents,
@@ -721,11 +769,17 @@ export function createApp(options: CreateAppOptions = {}) {
   const authenticated = authMiddleware(authDb, db, demoUserId);
   // Never route administrative reads through the privileged normal API login.
   // PostgreSQL tests without an isolated admin login leave these routes closed.
-  if (!postgresRls || options.adminPostgresDb) {
+  if (!postgresRls || options.adminPostgresDb || options.getAdminPostgresDb) {
+    let adminReadDb: ApplicationDatabase | undefined;
     mountAdminRoutes(app, {
       authDb,
-      readDb: applicationDatabase(options.adminPostgresDb ?? rawDatabase,
-        { enforceRls: postgresRls, role: 'fantasy_lpf_admin_reader' }),
+      getReadDb: () => {
+        if (adminReadDb) return adminReadDb;
+        const database = postgresRls ? options.adminPostgresDb ?? options.getAdminPostgresDb?.() : rawDatabase;
+        if (!database) throw new ApiError(503, 'ADMIN_UNAVAILABLE', 'El panel administrativo no está disponible.');
+        adminReadDb = applicationDatabase(database, { enforceRls: postgresRls, role: 'fantasy_lpf_admin_reader' });
+        return adminReadDb;
+      },
       authenticated,
       secureCookies,
     });
@@ -814,15 +868,17 @@ export function createApp(options: CreateAppOptions = {}) {
       const input = chipSchema.parse(req.body);
       const team = await getOwnedTeam(db, requireUser(req).userId, input.tournamentId);
       if (!team) throw new ApiError(404, 'TEAM_NOT_FOUND', 'No tienes equipo en este torneo.');
-      const gameweek = await assertGameweekOpen(db, input.tournamentId, input.gameweekId);
-      const existing = await db.prepare('SELECT * FROM team_chips WHERE fantasy_team_id = ? AND chip_id = ?')
-        .get(team.id, input.chipId) as Record<string, unknown> | undefined;
-      if (!existing?.unlocked_at) throw new ApiError(409, 'CHIP_LOCKED', 'Este comodín todavía no está desbloqueado.');
-      if (existing?.used_gameweek_id) throw new ApiError(409, 'CHIP_ALREADY_USED', 'Este comodín ya fue utilizado en el torneo.');
-      await db.transaction(async () => {
+      const gameweek = await db.transaction(async () => {
+        await db.prepare('SELECT id FROM fantasy_teams WHERE id = ? /* FOR_UPDATE */').get(team.id);
+        const gameweek = await assertGameweekOpen(db, input.tournamentId, input.gameweekId);
+        const existing = await db.prepare('SELECT * FROM team_chips WHERE fantasy_team_id = ? AND chip_id = ?')
+          .get(team.id, input.chipId);
+        if (!existing?.unlocked_at) throw new ApiError(409, 'CHIP_LOCKED', 'Este comodín todavía no está desbloqueado.');
+        if (existing.used_gameweek_id) throw new ApiError(409, 'CHIP_ALREADY_USED', 'Este comodín ya fue utilizado en el torneo.');
         await db.prepare('UPDATE team_chips SET active_gameweek_id = NULL, activated_at = NULL WHERE fantasy_team_id = ?').run(team.id);
         await db.prepare(`UPDATE team_chips SET active_gameweek_id = ?, activated_at = ?
           WHERE fantasy_team_id = ? AND chip_id = ?`).run(gameweek.id, now(), team.id, input.chipId);
+        return gameweek;
       })();
       res.json({ success: true, activeChip: input.chipId, gameweekId: gameweek.id });
     } catch (error) { next(error); }
@@ -833,9 +889,13 @@ export function createApp(options: CreateAppOptions = {}) {
       const input = chipSchema.parse(req.body);
       const team = await getOwnedTeam(db, requireUser(req).userId, input.tournamentId);
       if (!team) throw new ApiError(404, 'TEAM_NOT_FOUND', 'No tienes equipo en este torneo.');
-      await assertGameweekOpen(db, input.tournamentId, input.gameweekId);
-      await db.prepare(`UPDATE team_chips SET active_gameweek_id = NULL, activated_at = NULL
-        WHERE fantasy_team_id = ? AND chip_id = ? AND used_gameweek_id IS NULL`).run(team.id, input.chipId);
+      await db.transaction(async () => {
+        await db.prepare('SELECT id FROM fantasy_teams WHERE id = ? /* FOR_UPDATE */').get(team.id);
+        const gameweek = await assertGameweekOpen(db, input.tournamentId, input.gameweekId);
+        await db.prepare(`UPDATE team_chips SET active_gameweek_id = NULL, activated_at = NULL
+          WHERE fantasy_team_id = ? AND chip_id = ? AND active_gameweek_id = ? AND used_gameweek_id IS NULL`)
+          .run(team.id, input.chipId, gameweek.id);
+      })();
       res.json({ success: true });
     } catch (error) { next(error); }
   });
@@ -931,18 +991,19 @@ export function createApp(options: CreateAppOptions = {}) {
     try {
       const input = lineupSchema.parse(req.body);
       const userId = requireUser(req).userId;
-      const gameweek = await assertGameweekOpen(db, input.tournamentId, input.gameweekId);
-      const effectiveInput = { ...input, gameweekId: String(gameweek.id) };
       const team = await getOwnedTeam(db, userId, input.tournamentId);
       if (!team) throw new ApiError(404, 'TEAM_NOT_FOUND', 'No tienes equipo en este torneo.');
-      const squadRows = await db.prepare('SELECT player_id FROM squad_players WHERE fantasy_team_id = ?').all(team.id) as unknown as { player_id: string }[];
-      const squadIds = squadRows.map(row => row.player_id);
-      const players = await loadTournamentPlayers(db, input.tournamentId, squadIds);
-      validateLineup(players, input.formation, input.starters, input.bench, input.captainId, input.viceCaptainId);
-      await db.transaction(async () => {
+      const effectiveInput = await db.transaction(async () => {
+        await db.prepare('SELECT id FROM fantasy_teams WHERE id = ? /* FOR_UPDATE */').get(team.id);
+        const gameweek = await assertGameweekOpen(db, input.tournamentId, input.gameweekId);
+        const effectiveInput = { ...input, gameweekId: String(gameweek.id) };
+        const squadRows = await db.prepare('SELECT player_id FROM squad_players WHERE fantasy_team_id = ?').all(team.id);
+        const players = await loadTournamentPlayers(db, input.tournamentId, squadRows.map(row => String(row.player_id)));
+        validateLineup(players, input.formation, input.starters, input.bench, input.captainId, input.viceCaptainId);
         await replaceLineup(db, String(team.id), effectiveInput);
         await db.prepare('UPDATE fantasy_teams SET formation = ?, updated_at = ? WHERE id = ?')
           .run(input.formation, now(), team.id);
+        return effectiveInput;
       })();
       const updatedTeam = (await getOwnedTeam(db, userId, input.tournamentId))!;
       res.json({ success: true, team: await serializeTeam(db, updatedTeam, effectiveInput.gameweekId) });
@@ -1089,32 +1150,20 @@ export function createApp(options: CreateAppOptions = {}) {
       if (new Set(outIds).size !== outIds.length || new Set(inIds).size !== inIds.length || outIds.some(id => inIds.includes(id))) {
         throw new TeamRuleError('Los cambios no pueden repetir ni cruzar jugadores.');
       }
-      const current = await db.prepare(`SELECT sp.player_id, p.position
-        FROM squad_players sp JOIN players p ON p.id = sp.player_id WHERE sp.fantasy_team_id = ?`)
-        .all(team.id) as { player_id: string; position: z.infer<typeof POSITION> }[];
-      const currentIds = new Set(current.map(row => row.player_id));
-      if (outIds.some(id => !currentIds.has(id)) || inIds.some(id => currentIds.has(id))) {
-        throw new TeamRuleError('La transferencia contiene jugadores que no corresponden a tu plantilla.');
-      }
-      const incoming = await loadTournamentPlayers(db, input.tournamentId, inIds);
-      if (incoming.length !== inIds.length) throw new TeamRuleError('Uno o más jugadores entrantes no están activos en el torneo.');
-      const incomingById = new Map(incoming.map(player => [player.id, player]));
-      const currentById = new Map(current.map(player => [player.player_id, player]));
-      input.items.forEach(item => {
-        if (currentById.get(item.playerOutId)?.position !== incomingById.get(item.playerInId)?.position) {
-          throw new TeamRuleError('Cada transferencia debe conservar la posición del jugador saliente.');
-        }
-      });
-      const freeBefore = Number(team.free_transfers);
-      const usedFree = Math.min(freeBefore, input.items.length);
-      const wildcard = resolvedGameweek ? await db.prepare(`SELECT 1 FROM team_chips
-        WHERE fantasy_team_id = ? AND chip_id = 'wildcard' AND active_gameweek_id = ?`)
-        .get(team.id, resolvedGameweek.id) : undefined;
-      const pointsCost = wildcard ? 0 : (input.items.length - usedFree) * 4;
       const transferId = randomUUID();
-      const timestamp = now();
       const execution = await db.transaction(async () => {
-        await db.prepare('SELECT id FROM fantasy_teams WHERE id = ? /* FOR_UPDATE */').get(team.id);
+        const locked = await db.prepare('SELECT bank_cents, free_transfers FROM fantasy_teams WHERE id = ? /* FOR_UPDATE */').get(team.id);
+        if (!locked) throw new ApiError(404, 'TEAM_NOT_FOUND', 'No tienes equipo en este torneo.');
+        const gameweek = await assertGameweekOpen(db, input.tournamentId, input.gameweekId);
+        if (gameweek.id !== actualGameweekId) {
+          throw new ApiError(409, 'DEADLINE_PASSED', 'La jornada cambió. Actualiza el mercado antes de fichar.');
+        }
+        const freeBefore = Number(locked.free_transfers);
+        const usedFree = Math.min(freeBefore, input.items.length);
+        const wildcard = await db.prepare(`SELECT 1 FROM team_chips
+          WHERE fantasy_team_id = ? AND chip_id = 'wildcard' AND active_gameweek_id = ?`)
+          .get(team.id, actualGameweekId);
+        const pointsCost = wildcard ? 0 : (input.items.length - usedFree) * 4;
         // Prices and ownership are loaded again under the write transaction. These
         // values, rather than an earlier catalog response, authorize the operation.
         const freshCurrentRows = await db.prepare(`SELECT sp.player_id, sp.purchase_price_cents,
@@ -1136,7 +1185,7 @@ export function createApp(options: CreateAppOptions = {}) {
           throw new TeamRuleError('La plantilla cambió antes de confirmar la transferencia.');
         }
         const freshIncoming = await loadTournamentPlayers(db, input.tournamentId, inIds);
-        if (freshIncoming.length !== inIds.length) {
+        if (freshIncoming.length !== inIds.length || freshIncoming.some(player => !player.active)) {
           throw new TeamRuleError('Uno o más jugadores entrantes ya no están activos en el torneo.');
         }
         const freshIncomingById = new Map(freshIncoming.map(player => [player.id, player]));
@@ -1153,16 +1202,19 @@ export function createApp(options: CreateAppOptions = {}) {
           }
           return [item.playerOutId, { outgoing, incomingPlayer, quote }] as const;
         }));
-        const finalIds = freshCurrent.map(row => row.player_id).filter(id => !outIds.includes(id)).concat(inIds);
-        validateSquad(await loadTournamentPlayers(db, input.tournamentId, finalIds));
+        const retainedIds = freshCurrent.map(row => row.player_id).filter(id => !outIds.includes(id));
+        const finalPlayers = await loadTournamentPlayers(db, input.tournamentId, retainedIds.concat(inIds));
+        validateSquad(finalPlayers, new Set(retainedIds));
+        const lineup = await lineupAfterTransfers(db, String(team.id), input.tournamentId, actualGameweekId, input.items);
+        validateLineup(finalPlayers, lineup.formation, lineup.starters, lineup.bench, lineup.captainId, lineup.viceCaptainId);
 
-        const bankBefore = moneyCents((await db.prepare('SELECT bank_cents FROM fantasy_teams WHERE id = ?')
-          .get(team.id))?.bank_cents, 'fantasy_teams.bank_cents');
+        const bankBefore = moneyCents(locked.bank_cents, 'fantasy_teams.bank_cents');
         const sellTotal = [...quotes.values()].reduce((sum, value) => sum + value.quote.sellingPriceCents, 0);
         const buyTotal = [...quotes.values()].reduce((sum, value) => sum + value.incomingPlayer.price_cents, 0);
         const bankAfter = moneyCents(bankBefore + sellTotal - buyTotal, 'transfer bank_after_cents', true);
         if (bankAfter < 0) throw new TeamRuleError('No tienes presupuesto suficiente con los precios actuales.');
 
+        const timestamp = now();
         await db.prepare(`INSERT INTO transfers
           (id, fantasy_team_id, gameweek_id, bank_before_cents, bank_after_cents, points_cost, created_at,
            status, operation_origin, confirmed_at, wildcard_used)
@@ -1184,23 +1236,18 @@ export function createApp(options: CreateAppOptions = {}) {
           await insertItem.run(transferId, item.playerOutId, item.playerInId,
             quote.sellingPriceCents, added.price_cents, outgoing.purchase_price_cents,
             quote.profitLossCents, outgoing.purchase_gameweek_id);
-          await db.prepare(`UPDATE lineup_players SET player_id = ?
-            WHERE fantasy_team_id = ? AND gameweek_id = ? AND player_id = ?`)
-            .run(item.playerInId, team.id, actualGameweekId, item.playerOutId);
-          await db.prepare(`UPDATE lineups SET captain_player_id = CASE WHEN captain_player_id = ? THEN ? ELSE captain_player_id END,
-            vice_captain_player_id = CASE WHEN vice_captain_player_id = ? THEN ? ELSE vice_captain_player_id END,
-            submitted_at = ? WHERE fantasy_team_id = ? AND gameweek_id = ?`)
-            .run(item.playerOutId, item.playerInId, item.playerOutId, item.playerInId, timestamp, team.id, actualGameweekId);
         }
+        await replaceLineup(db, String(team.id), lineup);
         await db.prepare(`UPDATE fantasy_teams SET bank_cents = ?, free_transfers = ?,
           transfer_penalty_points = transfer_penalty_points + ?, updated_at = ? WHERE id = ?`)
           .run(bankAfter, wildcard ? freeBefore : freeBefore - usedFree, pointsCost, timestamp, team.id);
-        return { bankBefore, bankAfter };
+        await assertGameweekOpen(db, input.tournamentId, actualGameweekId);
+        return { bankBefore, bankAfter, pointsCost };
       })();
       res.status(201).json({
         success: true,
         transfer: { id: transferId, gameweekId: actualGameweekId,
-          bankBeforeCents: execution.bankBefore, bankAfterCents: execution.bankAfter, pointsCost },
+          bankBeforeCents: execution.bankBefore, bankAfterCents: execution.bankAfter, pointsCost: execution.pointsCost },
         team: await serializeTeam(db, (await getOwnedTeam(db, userId, input.tournamentId))!, actualGameweekId),
       });
     } catch (error) { next(error); }

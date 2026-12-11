@@ -27,7 +27,7 @@ import { ManagerProfileModal } from './components/modals/ManagerProfileModal';
 import { Player, Formation, FantasyTeam, TransferHistoryRecord, UserProfile, UserAccountData, ChipId } from './types/fantasy';
 import { createNewUserAccount, userDatabase } from './services/userDatabase';
 import { authService, AuthUser } from './services/authService';
-import { lpfDataService, type ApiMatch } from './services/lpfDataService';
+import { lpfDataService, type ApiGameweek, type ApiMatch } from './services/lpfDataService';
 import { ApiError } from './services/apiClient';
 import { arrangeLineupForFormation } from './domain/lineupFormation';
 
@@ -42,6 +42,7 @@ export default function App() {
   const [startupError, setStartupError] = useState<string | null>(null);
   const [tournamentId, setTournamentId] = useState('');
   const [gameweekId, setGameweekId] = useState('current');
+  const [gameweekInfo, setGameweekInfo] = useState<ApiGameweek | null>(null);
   const [deadlinePassed, setDeadlinePassed] = useState(true);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<'signin' | 'signup'>('signup');
@@ -77,6 +78,7 @@ export default function App() {
         setTournamentId(nextTournamentId);
         setGameweekId(nextGameweekId);
         setCurrentGameweek(catalog.currentGameweek?.weekNumber ?? null);
+        setGameweekInfo(catalog.currentGameweek);
         setDeadlinePassed(!catalog.currentGameweek || catalog.currentGameweek.status !== 'OPEN' ||
           !catalog.currentGameweek.deadlineAt || Date.parse(catalog.currentGameweek.deadlineAt) <= Date.now());
         const user = await authService.restoreSession();
@@ -182,14 +184,54 @@ export default function App() {
     }
   };
 
-  // Refetch fixtures whenever the jornadas tab is opened, then keep polling while it stays open
-  // so a score confirmed by the canonical sync shows up without needing a full page reload.
+  // Ask the server for the current round even when another tab of the game is open.
   useEffect(() => {
-    if (currentTab !== 'jornadas' || !tournamentId) return;
-    void refreshMatches(true);
-    const interval = setInterval(() => void refreshMatches(true), 60_000);
-    return () => clearInterval(interval);
-  }, [currentTab, tournamentId, gameweekId]);
+    if (!currentUser?.onboardingCompleted || !tournamentId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let pending = false;
+    const refreshCurrentRound = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const { gameweek, matches: latestMatches } = await lpfDataService.loadMatchSchedule(tournamentId, 'current', signal);
+        if (signal.aborted) return;
+        if (gameweek && gameweek.id !== gameweekId) {
+          setDeadlinePassed(true);
+          await userDatabase.loadUserAccount(currentUser, tournamentId, gameweek.id, signal);
+          const account = await userDatabase.loadGameState(tournamentId, gameweek.id, signal);
+          if (signal.aborted) return;
+          setCurrentUserAccount(account);
+          setTeam(account.squad);
+          setTransferHistory(account.transferHistory);
+          setLastSavedLineup(account.squad);
+          setPlayerForPurchase(null);
+          setGameweekId(gameweek.id);
+        }
+        setGameweekInfo(gameweek);
+        setCurrentGameweek(gameweek?.weekNumber ?? null);
+        const deadline = Date.parse(gameweek?.deadlineAt ?? '');
+        setDeadlinePassed(gameweek?.status !== 'OPEN' || !Number.isFinite(deadline) || deadline <= Date.now());
+        setMatches(latestMatches);
+        setMatchesUpdatedAt(new Date());
+      } catch (error) {
+        if (!signal.aborted) console.warn('No se pudo actualizar la jornada vigente.', error);
+      } finally {
+        pending = false;
+      }
+    };
+    void refreshCurrentRound();
+    const interval = setInterval(() => void refreshCurrentRound(), 30_000);
+    return () => { controller.abort(); clearInterval(interval); };
+  }, [currentUser, tournamentId, gameweekId]);
+
+  useEffect(() => {
+    if (gameweekInfo?.status !== 'OPEN' || deadlinePassed) return;
+    const remaining = Date.parse(gameweekInfo.deadlineAt ?? '') - Date.now();
+    if (!Number.isFinite(remaining) || remaining > 2_147_483_647) return;
+    const timer = setTimeout(() => setDeadlinePassed(true), Math.max(0, remaining));
+    return () => clearTimeout(timer);
+  }, [gameweekInfo, deadlinePassed]);
 
   const handleSaveProfile = async (updated: UserProfile) => {
     try {
@@ -251,10 +293,13 @@ export default function App() {
 
   // Map of all players by ID
   const playerMap = useMemo(() => {
-    const map = new Map<string, Player>();
+    const map = new Map<string, Player>((currentUserAccount.ownedPlayers ?? []).map(player => {
+      const quote = currentUserAccount.ownedPlayerEconomy?.[player.id];
+      return [player.id, { ...player, purchasePrice: quote?.purchasePrice, sellingPrice: quote?.sellingPrice }] as const;
+    }));
     playersWithEconomy.forEach(p => map.set(p.id, p));
     return map;
-  }, [playersWithEconomy]);
+  }, [playersWithEconomy, currentUserAccount.ownedPlayers, currentUserAccount.ownedPlayerEconomy]);
 
   // Map of all clubs by ID, for rendering crests on the fixtures list
   const clubById = useMemo(() => {
@@ -814,8 +859,9 @@ export default function App() {
       {isGameweekModalOpen && currentGameweek !== null && (
         <GameweekStatusModal
           currentGameweek={currentGameweek}
-          deadlineAt={lpfDataService.getCurrentGameweek()?.deadlineAt}
-          status={lpfDataService.getCurrentGameweek()?.status}
+          deadlineAt={gameweekInfo?.deadlineAt}
+          status={gameweekInfo?.status}
+          deadlinePassed={deadlinePassed}
           onClose={() => setIsGameweekModalOpen(false)}
           onGoToFixtures={() => {
             setIsGameweekModalOpen(false);

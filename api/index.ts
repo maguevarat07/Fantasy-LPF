@@ -5,7 +5,7 @@ import { getAdminPostgresDatabase, getPostgresDatabase } from '../server/postgre
 // function instance. The local entry point in server/index.ts remains responsible for listen().
 const app = createApp({
   postgresDb: getPostgresDatabase(),
-  adminPostgresDb: getAdminPostgresDatabase(),
+  getAdminPostgresDb: process.env.ADMIN_DATABASE_URL?.trim() ? getAdminPostgresDatabase : undefined,
   secureCookies: true,
 });
 

@@ -4,6 +4,7 @@ interface GameweekStatusModalProps {
   currentGameweek: number;
   deadlineAt?: string;
   status?: string;
+  deadlinePassed: boolean;
   onClose: () => void;
   onGoToFixtures?: () => void;
 }
@@ -12,6 +13,7 @@ export const GameweekStatusModal: React.FC<GameweekStatusModalProps> = ({
   currentGameweek,
   deadlineAt,
   status,
+  deadlinePassed,
   onClose,
   onGoToFixtures
 }) => {
@@ -55,7 +57,8 @@ export const GameweekStatusModal: React.FC<GameweekStatusModalProps> = ({
   const deadlineLabel = deadlineAt
     ? new Intl.DateTimeFormat('es-PA', { timeZone: 'America/Panama', dateStyle: 'medium', timeStyle: 'short' }).format(new Date(deadlineAt))
     : 'Pendiente de confirmación';
-  const statusLabel = status === 'FINISHED' ? 'FINALIZADA' : status === 'LIVE' ? 'EN DISPUTA' : 'ABIERTA';
+  const statusLabel = status === 'FINISHED' ? 'FINALIZADA' : status === 'LIVE' ? 'EN DISPUTA'
+    : !status ? 'PENDIENTE' : deadlinePassed ? 'CERRADA' : 'ABIERTA';
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-surface-container-lowest/85 backdrop-blur-md px-gutter-mobile pb-safe">
@@ -145,9 +148,7 @@ export const GameweekStatusModal: React.FC<GameweekStatusModalProps> = ({
                   Estado de Fichajes
                 </span>
                 <span className="font-semibold text-primary mt-0.5 block">
-                  {status === 'OPEN' && deadlineAt && Date.parse(deadlineAt) > Date.now()
-                    ? 'Mercado habilitado'
-                    : 'Mercado cerrado'}
+                  {deadlinePassed ? 'Mercado cerrado' : 'Mercado habilitado'}
                 </span>
               </div>
             </div>

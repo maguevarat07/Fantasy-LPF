@@ -38,7 +38,7 @@ export async function loadTournamentPlayers(
   if (playerIds.length === 0) return [];
   const placeholders = playerIds.map(() => '?').join(',');
   const rows = await db.prepare(`
-    SELECT p.id, p.club_id, p.position, tp.price_cents, tp.active
+    SELECT p.id, p.club_id, p.position, tp.price_cents, (tp.active AND p.active) AS active
     FROM tournament_players tp
     JOIN players p ON p.id = tp.player_id
     WHERE tp.tournament_id = ? AND p.id IN (${placeholders})
@@ -50,13 +50,13 @@ export async function loadTournamentPlayers(
   }));
 }
 
-export function validateSquad(players: readonly PlayerRow[]): number {
+export function validateSquad(players: readonly PlayerRow[], retainedIds: ReadonlySet<string> = new Set()): number {
   if (players.length !== 15) throw new TeamRuleError('La plantilla debe contener exactamente 15 jugadores.');
   if (new Set(players.map(player => player.id)).size !== 15) {
     throw new TeamRuleError('La plantilla no puede contener jugadores repetidos.');
   }
-  if (players.some(player => !player.active)) {
-    throw new TeamRuleError('Todos los jugadores deben estar activos en el torneo.');
+  if (players.some(player => !player.active && !retainedIds.has(player.id))) {
+    throw new TeamRuleError('Los nuevos fichajes deben estar activos en el torneo.');
   }
 
   const byPosition: Record<Position, number> = { GK: 0, DEF: 0, MID: 0, FWD: 0 };

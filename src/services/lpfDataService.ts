@@ -11,6 +11,8 @@ export interface CompletenessReport {
   lastSyncTimestamp: string; status?: string; message?: string;
 }
 
+export type ApiGameweek = { id: string; weekNumber?: number; deadlineAt?: string; status?: string };
+
 type ApiCatalog = {
   tournament: { id: string; name: string; status: string; budgetCents: number } | null;
   clubs: Array<{ id: string; name: string; code: string; active: number | boolean }>;
@@ -18,7 +20,7 @@ type ApiCatalog = {
     totalPoints?: number; recentForm?: number; lastGwPoints?: number; goals?: number; assists?: number;
     cleanSheets?: number; yellowCards?: number; redCards?: number; ownGoals?: number; matchesPlayed?: number;
     priceHistory?: Array<{ gameweekId: string; gameweekName?: string; priceCents: number; changeCents: number; effectiveAt: string }> }>;
-  currentGameweek: { id: string; weekNumber?: number; deadlineAt?: string; status?: string } | null;
+  currentGameweek: ApiGameweek | null;
   completeness: { status: string; clubCount: number; playerCount: number; message: string;
     sourcesStatus?: CompletenessReport['sourcesStatus']; lastSyncTimestamp?: string };
 };
@@ -83,9 +85,12 @@ class LpfDataService {
   getSourceObservations(): SourceObservation[] { return [...this.observations]; }
 
   async loadMatches(tournamentId: string, gameweekId = 'current'): Promise<ApiMatch[]> {
+    return (await this.loadMatchSchedule(tournamentId, gameweekId)).matches;
+  }
+
+  async loadMatchSchedule(tournamentId: string, gameweekId = 'current', signal?: AbortSignal) {
     const query = new URLSearchParams({ tournamentId, gameweekId });
-    const response = await api<{ matches: ApiMatch[] }>(`/matches?${query}`);
-    return response.matches;
+    return api<{ gameweek: ApiGameweek | null; matches: ApiMatch[] }>(`/matches?${query}`, { signal });
   }
 
   async syncCanonicalData(): Promise<CompletenessReport> {

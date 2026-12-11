@@ -48,6 +48,16 @@ describe('administrative isolation', () => {
     await admin.get('/api/admin/overview').expect(200);
     const users = await admin.get('/api/admin/users?search=admin&filter=active&sort=name').expect(200);
     expect(users.body.users).toHaveLength(1);
+    for (const username of ['sin_sesion', 'sesion_antigua', 'sesion_reciente']) {
+      const { body } = await request(app).post('/api/auth/register').send({
+        email: `${username}@example.test`, username, password: 'correct horse battery staple', managerName: username,
+      }).expect(201);
+      if (username === 'sin_sesion') db.prepare('DELETE FROM sessions WHERE user_id=?').run(body.user.id);
+      if (username === 'sesion_antigua') db.prepare("UPDATE sessions SET last_seen_at='2000-01-01T00:00:00Z' WHERE user_id=?").run(body.user.id);
+    }
+    const inactive = await admin.get('/api/admin/users?filter=inactive').expect(200);
+    expect(inactive.body.users.map((user: { username: string }) => user.username).sort())
+      .toEqual(['sesion_antigua', 'sin_sesion']);
     await admin.get(`/api/admin/users/${registered.body.user.id}`).expect(200);
     await admin.get(`/api/admin/users/${registered.body.user.id}/team`).expect(200);
     await admin.get('/api/admin/system/status').expect(200);

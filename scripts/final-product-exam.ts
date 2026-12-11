@@ -5,15 +5,16 @@ import Database from 'better-sqlite3';
 import request from 'supertest';
 import { createApp } from '../server/app.ts';
 
-type CatalogPlayer = { id: string; clubId: string; position: 'GK' | 'DEF' | 'MID' | 'FWD'; totalPoints?: number; matchesPlayed?: number };
-type Catalog = { tournament: { id: string }; clubs: unknown[]; players: CatalogPlayer[] };
+type CatalogPlayer = { id: string; clubId: string; position: 'GK' | 'DEF' | 'MID' | 'FWD'; priceCents: number; totalPoints?: number; matchesPlayed?: number };
+type Catalog = { tournament: { id: string; budgetCents: number }; clubs: unknown[]; players: CatalogPlayer[] };
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
 
-function chooseSquad(players: CatalogPlayer[], reverse = false): CatalogPlayer[] {
-  const source = reverse ? [...players].reverse() : players;
+function chooseSquad(players: CatalogPlayer[], budgetCents: number, reverse = false): CatalogPlayer[] {
+  const source = [...players].sort((a, b) =>
+    Number(a.priceCents) - Number(b.priceCents) || (reverse ? b.id.localeCompare(a.id) : a.id.localeCompare(b.id)));
   const quotas = { GK: 2, DEF: 5, MID: 5, FWD: 3 } as const;
   const clubCounts = new Map<string, number>();
   const chosen: CatalogPlayer[] = [];
@@ -26,6 +27,8 @@ function chooseSquad(players: CatalogPlayer[], reverse = false): CatalogPlayer[]
     }
   }
   assert(chosen.length === 15, 'No fue posible construir una plantilla válida desde el catálogo canónico.');
+  const cost = chosen.reduce((total, player) => total + Number(player.priceCents), 0);
+  assert(cost <= Number(budgetCents), `El fixture cuesta ${cost} centavos y excede el presupuesto de ${budgetCents}.`);
   return chosen;
 }
 
@@ -83,8 +86,8 @@ async function main() {
         ...selected, captainId: selected.starters[9], viceCaptainId: selected.starters[8],
       }).expect(201);
     };
-    const teamA = (await createTeam(agentA, 'Canaleros FC', chooseSquad(catalog.players))).body.team;
-    const teamB = (await createTeam(agentB, 'Marea Roja FC', chooseSquad(catalog.players, true))).body.team;
+    const teamA = (await createTeam(agentA, 'Canaleros FC', chooseSquad(catalog.players, catalog.tournament.budgetCents))).body.team;
+    const teamB = (await createTeam(agentB, 'Marea Roja FC', chooseSquad(catalog.players, catalog.tournament.budgetCents, true))).body.team;
     results.usuarioA = 'PASS';
     results.usuarioB = 'PASS';
 

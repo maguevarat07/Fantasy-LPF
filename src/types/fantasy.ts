@@ -295,6 +295,7 @@ export interface UserAccountData {
   profile: UserProfile;
   squad: FantasyTeam;
   ownedPlayerEconomy?: Record<string, OwnedPlayerEconomy>;
+  ownedPlayers?: Player[];
   transferHistory: TransferHistoryRecord[];
   leagues: UserLeagueEnrollment[];
   boosters: BoosterChip[];

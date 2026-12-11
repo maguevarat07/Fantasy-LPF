@@ -3,7 +3,7 @@ import request from 'supertest';
 import { createApp } from './app.js';
 import { canonicalDataRepository, openDatabase, seedGameweek, seedTournament, type SqliteDatabase } from './db.js';
 import { persistEntities } from './ingestion/repository.js';
-import { calculatePlayerPoints } from './scoring.js';
+import { calculatePlayerPoints, recalculateGameweek } from './scoring.js';
 
 const databases: SqliteDatabase[] = [];
 
@@ -47,6 +47,16 @@ function onboarding(teamName: string) {
     captainId: 'fwd-1',
     viceCaptainId: 'mid-1',
   };
+}
+
+function addConfirmedGoal(db: SqliteDatabase, gameweekId: string, id: string, playerId: string, goals = 1) {
+  const at = new Date().toISOString();
+  db.prepare(`INSERT INTO matches(id, home_club_name, away_club_name, home_score, away_score,
+    created_at, updated_at, gameweek_id, score_status) VALUES (?, 'Casa', 'Visita', 1, 1, ?, ?, ?, 'CONFIRMED')`)
+    .run(id, at, at, gameweekId);
+  db.prepare(`INSERT INTO player_match_stats(player_id, match_id, source, starter, goals,
+    source_url, external_id, updated_at) VALUES (?, ?, 'LPF', 1, ?, 'https://example.test', ?, ?)`)
+    .run(playerId, id, goals, id, at);
 }
 
 afterEach(() => {
@@ -237,6 +247,81 @@ describe('economía de transferencias', () => {
 });
 
 describe('Fantasy LPF backend', () => {
+  it('separa puntos, goles y apariciones por torneo en el catálogo', async () => {
+    const db = testDatabase();
+    seedTournament(db, { id: 'clausura-qa', name: 'Clausura QA' });
+    seedGameweek(db, { id: 'gw-otro', tournamentId: 'clausura-qa', weekNumber: 1,
+      name: 'Otra jornada', deadlineAt: '2026-08-01T00:00:00Z', status: 'FINISHED' });
+    db.prepare(`INSERT INTO tournament_players (tournament_id, player_id, price_cents, active)
+      VALUES ('clausura-qa', 'fwd-1', 500000000, 1)`).run();
+    addConfirmedGoal(db, 'gw-1', 'partido-a', 'fwd-1');
+    addConfirmedGoal(db, 'gw-otro', 'partido-b', 'fwd-1', 3);
+    recalculateGameweek(db, 'gw-1');
+    recalculateGameweek(db, 'gw-otro');
+    const app = createApp({ db });
+    const first = await request(app).get('/api/catalog?tournamentId=apertura-2026').expect(200);
+    const second = await request(app).get('/api/catalog?tournamentId=clausura-qa').expect(200);
+    expect(first.body.players.find((player: { id: string }) => player.id === 'fwd-1'))
+      .toMatchObject({ goals: 1, matchesPlayed: 1, totalPoints: 5, recentForm: 5 });
+    expect(second.body.players[0]).toMatchObject({ goals: 3, matchesPlayed: 1, totalPoints: 13, recentForm: 13 });
+  });
+
+  it('guarda un XI heredado al fichar y mantiene visibles las bajas que aún pertenecen al equipo', async () => {
+    const db = testDatabase();
+    const agent = request.agent(createApp({ db, secureCookies: false }));
+    await agent.post('/api/auth/register').send({
+      email: 'rollover@example.test', username: 'rollover', password: 'correct horse battery staple', managerName: 'QA Rollover',
+    }).expect(201);
+    const previous = (await agent.post('/api/onboarding').send(onboarding('Equipo QA')).expect(201)).body.team.lineup;
+    seedGameweek(db, { id: 'gw-2', tournamentId: 'apertura-2026', weekNumber: 2,
+      name: 'Jornada 2', deadlineAt: '2099-01-08T00:00:00.000Z', status: 'OPEN' });
+    db.prepare("UPDATE gameweeks SET status='FINISHED' WHERE id='gw-1'").run();
+    db.prepare("UPDATE tournament_players SET active=0 WHERE player_id IN ('fwd-1','def-5','fwd-5')").run();
+    const payload = { tournamentId: 'apertura-2026', gameweekId: 'gw-2' };
+    await agent.post('/api/transfers').send({ ...payload, items: [{ playerOutId: 'fwd-1', playerInId: 'fwd-5' }] }).expect(422);
+    const { body } = await agent.post('/api/transfers').send({
+      ...payload, items: [{ playerOutId: 'fwd-1', playerInId: 'fwd-4' }],
+    }).expect(201);
+    expect(body.team.squad.find((player: { id: string }) => player.id === 'def-5')).toMatchObject({ status: 'INACTIVE' });
+    expect(body.team.lineup).toMatchObject({ gameweekId: 'gw-2', captainId: 'fwd-4' });
+    expect(body.team.lineup.players).not.toContainEqual(expect.objectContaining({ playerId: 'fwd-1' }));
+    const old = await agent.get('/api/team?tournamentId=apertura-2026&gameweekId=gw-1').expect(200);
+    expect(old.body.team.lineup).toEqual(previous);
+    addConfirmedGoal(db, 'gw-2', 'partido-nuevo', 'fwd-4');
+    expect(recalculateGameweek(db, 'gw-2').teams).toBe(1);
+    expect(db.prepare('SELECT total_points FROM team_gameweek_scores WHERE gameweek_id=?').get('gw-2'))
+      .toEqual({ total_points: 10 });
+  });
+
+  it.each([['triple_cap', 15], ['bench_boost', 16]])('conserva %s al recalcular y corrige las jornadas de un partido reasignado', async (chip, total) => {
+    const db = testDatabase();
+    const agent = request.agent(createApp({ db, secureCookies: false }));
+    await agent.post('/api/auth/register').send({
+      email: 'score@example.test', username: 'score_qa', password: 'correct horse battery staple', managerName: 'QA Score',
+    }).expect(201);
+    const { body } = await agent.post('/api/onboarding').send(onboarding('Equipo QA')).expect(201);
+    const teamId = body.team.id;
+    seedGameweek(db, { id: 'gw-2', tournamentId: 'apertura-2026', weekNumber: 2,
+      name: 'Jornada 2', deadlineAt: '2099-01-08T00:00:00.000Z', status: 'OPEN' });
+    const { teamName: _name, province: _province, favoriteClubId: _favorite, ...lineup } = onboarding('Equipo QA');
+    await agent.put('/api/team/lineup').send({ ...lineup, gameweekId: 'gw-2' }).expect(200);
+    db.prepare(`INSERT INTO team_chips(fantasy_team_id, chip_id, unlocked_at, active_gameweek_id)
+      VALUES (?, ?, ?, 'gw-1')`).run(teamId, chip, new Date().toISOString());
+    addConfirmedGoal(db, 'gw-1', 'partido-capitan', 'fwd-1');
+    addConfirmedGoal(db, 'gw-1', 'partido-banca', 'mid-4');
+    recalculateGameweek(db, 'gw-1');
+    recalculateGameweek(db, 'gw-2');
+    recalculateGameweek(db, 'gw-1');
+    const points = () => db.prepare('SELECT gameweek_id, total_points FROM team_gameweek_scores ORDER BY gameweek_id').all();
+    expect(points()).toEqual([{ gameweek_id: 'gw-1', total_points: total },
+      { gameweek_id: 'gw-2', total_points: 0 }]);
+    db.prepare("UPDATE matches SET gameweek_id='gw-2' WHERE id='partido-capitan'").run();
+    recalculateGameweek(db, 'gw-2');
+    expect(db.prepare("SELECT gameweek_id FROM player_fantasy_points WHERE match_id='partido-capitan'").get())
+      .toEqual({ gameweek_id: 'gw-2' });
+    expect(points()).toEqual([{ gameweek_id: 'gw-1', total_points: chip === 'bench_boost' ? 6 : 0 },
+      { gameweek_id: 'gw-2', total_points: 10 }]);
+  });
   it('aplica exactamente las reglas de puntuación LPF', () => {
     expect(calculatePlayerPoints({ position: 'GK', started: true, substituteIn: false, goals: 1,
       confirmedAssists: 1, yellowCards: 1, redCards: 0, ownGoals: 0, cleanSheet: true })).toMatchObject({
@@ -345,7 +430,8 @@ describe('Fantasy LPF backend', () => {
     await viewer.get('/api/me').expect(401);
     expect((db.prepare('SELECT name FROM fantasy_teams WHERE user_id=?').get(demoUserId) as { name: string }).name)
       .toBe('Fantasy Demo');
-    db.prepare("INSERT INTO admin_user_roles(user_id,role,granted_by) VALUES (?,'ADMIN','test')").run(demoUserId);
+    db.prepare("INSERT INTO admin_user_roles(user_id,role,granted_by,granted_at) VALUES (?,'ADMIN','test',?)")
+      .run(demoUserId, new Date().toISOString());
     const promoted = await request(app).post('/api/auth/demo').expect(503);
     expect(promoted.body.error.code).toBe('DEMO_UNAVAILABLE');
   });

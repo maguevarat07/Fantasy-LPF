@@ -4,6 +4,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 import { generateSecret, generateURI, verify } from 'otplib';
 import { z } from 'zod';
 import type { ApplicationDatabase } from './applicationDatabase.js';
+import { consumeRateLimit } from './rateLimit.js';
 import { moneyCents } from './money.js';
 import { ownershipPriceQuote } from './marketEconomy.js';
 
@@ -41,25 +42,16 @@ function decrypt(value: string): string {
   return Buffer.concat([decipher.update(body), decipher.final()]).toString('utf8');
 }
 
-export async function consumeAdminRateLimit(db: ApplicationDatabase, bucket: string, limit: number, minutes: number): Promise<boolean> {
-  const key = hash(bucket);
-  const timestamp = new Date().toISOString();
-  const reset = new Date(Date.now() + minutes * 60_000).toISOString();
-  await db.prepare(`INSERT INTO admin_rate_limits(bucket,attempts,reset_at) VALUES(?,1,?)
-    ON CONFLICT(bucket) DO UPDATE SET attempts = CASE WHEN admin_rate_limits.reset_at <= ? THEN 1 ELSE admin_rate_limits.attempts + 1 END,
-      reset_at = CASE WHEN admin_rate_limits.reset_at <= ? THEN excluded.reset_at ELSE admin_rate_limits.reset_at END`)
-    .run(key, reset, timestamp, timestamp);
-  const row = await db.prepare('SELECT attempts FROM admin_rate_limits WHERE bucket=?').get(key);
-  return Number(row?.attempts ?? 0) <= limit;
-}
-
 export function mountAdminRoutes(app: Express, options: {
   authDb: ApplicationDatabase;
-  readDb: ApplicationDatabase;
+  getReadDb: () => ApplicationDatabase;
   authenticated: Handler;
   secureCookies: boolean;
 }): void {
-  const { authDb, readDb, authenticated, secureCookies } = options;
+  const { authDb, getReadDb, authenticated, secureCookies } = options;
+  const readDb = { prepare: (sql: string) => getReadDb().prepare(sql) };
+  const consumeAdminRateLimit = (bucket: string, limit: number, minutes: number) =>
+    consumeRateLimit(authDb, 'admin_rate_limits', bucket, limit, minutes);
   const cookieName = secureCookies ? '__Host-fantasy_lpf_admin' : 'fantasy_lpf_admin';
   const wrap = (handler: Handler): Handler => (req, res, next) => { Promise.resolve(handler(req, res, next)).catch(next); };
   const deny = (res: Response, status: number, code: string) => res.status(status).json({ error: { code, message: 'Acceso administrativo denegado.' } });
@@ -107,7 +99,7 @@ export function mountAdminRoutes(app: Express, options: {
     next();
   });
   const limited: Handler = wrap(async (req, res, next) => {
-    const allowed = await consumeAdminRateLimit(authDb, `admin:${req.auth?.userId}:${req.ip}`, 180, 15);
+    const allowed = await consumeAdminRateLimit(`admin:${req.auth?.userId}:${req.ip}`, 180, 15);
     if (!allowed) return void deny(res, 429, 'RATE_LIMITED');
     next();
   });
@@ -137,7 +129,7 @@ export function mountAdminRoutes(app: Express, options: {
   app.post('/api/admin/mfa/setup', ...base, sameOrigin, wrap(async (req, res) => {
     const { password } = setupSchema.parse(req.body);
     const userId = req.auth!.userId;
-    if (!await consumeAdminRateLimit(authDb, `mfa-setup:${userId}:${req.ip}`, 5, 15)) return void deny(res, 429, 'RATE_LIMITED');
+    if (!await consumeAdminRateLimit(`mfa-setup:${userId}:${req.ip}`, 5, 15)) return void deny(res, 429, 'RATE_LIMITED');
     const row = await authDb.prepare('SELECT password_hash,email FROM users WHERE id=?').get(userId);
     if (!row || !bcrypt.compareSync(password, String(row.password_hash))) return void deny(res, 401, 'INVALID_CREDENTIALS');
     const existing = await authDb.prepare('SELECT confirmed_at FROM admin_mfa_credentials WHERE user_id=?').get(userId);
@@ -154,7 +146,7 @@ export function mountAdminRoutes(app: Express, options: {
   const verifyCode = async (req: AuthRequest, res: Response, mode: 'confirm' | 'verify') => {
     const { code } = codeSchema.parse(req.body);
     const userId = req.auth!.userId;
-    if (!await consumeAdminRateLimit(authDb, `mfa:${userId}:${req.ip}`, 8, 15)) return void deny(res, 429, 'RATE_LIMITED');
+    if (!await consumeAdminRateLimit(`mfa:${userId}:${req.ip}`, 8, 15)) return void deny(res, 429, 'RATE_LIMITED');
     const credential = await authDb.prepare('SELECT secret_ciphertext,confirmed_at,last_used_step FROM admin_mfa_credentials WHERE user_id=?').get(userId);
     if (!credential || Boolean(credential.confirmed_at) !== (mode === 'verify')) return void deny(res, 403, 'MFA_NOT_READY');
     const result = await verify({ secret: decrypt(String(credential.secret_ciphertext)), token: code,
@@ -208,7 +200,7 @@ export function mountAdminRoutes(app: Express, options: {
     const filterSql = {
       all: '1=1',
       active: '(SELECT max(s.last_seen_at) FROM sessions s WHERE s.user_id=u.id) >= ?',
-      inactive: 'coalesce((SELECT max(s.last_seen_at) FROM sessions s WHERE s.user_id=u.id),\'\') < ?',
+      inactive: 'NOT EXISTS (SELECT 1 FROM sessions s WHERE s.user_id=u.id AND s.last_seen_at >= ?)',
       'onboarding-complete': 'EXISTS (SELECT 1 FROM fantasy_teams ft WHERE ft.user_id=u.id)',
       'onboarding-incomplete': 'NOT EXISTS (SELECT 1 FROM fantasy_teams ft WHERE ft.user_id=u.id)',
       'has-team': 'EXISTS (SELECT 1 FROM fantasy_teams ft WHERE ft.user_id=u.id)',

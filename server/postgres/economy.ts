@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { calculatePlayerPoints, SCORING_VERSION } from '../scoring.js';
+import { calculatePlayerPoints, RELATED_SCORED_GAMEWEEKS, SCORING_VERSION } from '../scoring.js';
 import {
   calculatePriceQuotes, createPricingInputSnapshot, pricingConfigFromEnv,
   type PlayerPricingInput, type PricingEngineInput, type PricingPosition, type PricingRunResult,
@@ -13,16 +13,25 @@ export async function recalculateGameweekPostgres(
   db: PostgresDatabase,
   gameweekId: string,
 ): Promise<{ players: number; teams: number }> {
-  const rows = await db.query<Row>(`select s.*,p.position,p.club_id as player_club_id,
+  return db.transaction(async tx => {
+    const related = await tx.query<{ id: string }>(
+      RELATED_SCORED_GAMEWEEKS.replaceAll('?', '$1'), [gameweekId]);
+    for (const { id } of related) await recalculateSingleGameweek(tx, id);
+    return recalculateSingleGameweek(tx, gameweekId);
+  });
+}
+
+async function recalculateSingleGameweek(tx: PostgresExecutor, gameweekId: string) {
+  const rows = await tx.query<Row>(`select s.*,p.position,p.club_id as player_club_id,
     m.home_club_id,m.away_club_id,m.home_score,m.away_score
     from player_match_stats s join players p on p.id=s.player_id join matches m on m.id=s.match_id
     where m.gameweek_id=$1 and m.score_status in ('CONFIRMED','CORRECTED')`, [gameweekId]);
   const at = timestamp();
-  const teamCount = await db.transaction(async tx => {
     // If a previously confirmed match is quarantined after sources disagree,
     // withdraw its old score before recomputing teams from verified matches.
     await tx.execute(`delete from player_fantasy_points pfp where pfp.gameweek_id=$1
-      and not exists (select 1 from matches m where m.id=pfp.match_id
+      and not exists (select 1 from matches m join player_match_stats s on s.match_id=m.id
+        where m.id=pfp.match_id and m.gameweek_id=pfp.gameweek_id and s.player_id=pfp.player_id
         and m.score_status in ('CONFIRMED','CORRECTED'))`, [gameweekId]);
     for (const row of rows) {
       const clubId = String(row.club_id ?? row.player_club_id ?? '');
@@ -41,7 +50,8 @@ export async function recalculateGameweekPostgres(
         goal_points,assist_points,clean_sheet_points,yellow_card_points,red_card_points,own_goal_points,
         total_points,input_hash,calculation_version,calculated_at)
         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-        on conflict(player_id,match_id) do update set participation_points=excluded.participation_points,
+        on conflict(player_id,match_id) do update set gameweek_id=excluded.gameweek_id,
+        participation_points=excluded.participation_points,
         goal_points=excluded.goal_points,assist_points=excluded.assist_points,
         clean_sheet_points=excluded.clean_sheet_points,yellow_card_points=excluded.yellow_card_points,
         red_card_points=excluded.red_card_points,own_goal_points=excluded.own_goal_points,
@@ -51,25 +61,25 @@ export async function recalculateGameweekPostgres(
         points.assistPoints, points.cleanSheetPoints, points.yellowCardPoints, points.redCardPoints,
         points.ownGoalPoints, points.totalPoints, hash, SCORING_VERSION, at]);
     }
-    const teams = await tx.query<{ fantasy_team_id: string }>('select distinct fantasy_team_id from lineups where gameweek_id=$1', [gameweekId]);
+    const teams = await tx.query<{ fantasy_team_id: string }>('select fantasy_team_id from lineups where gameweek_id=$1 order by fantasy_team_id', [gameweekId]);
     for (const team of teams) await scoreTeam(tx, team.fantasy_team_id, gameweekId, at);
-    return teams.length;
-  });
-  return { players: rows.length, teams: teamCount };
+    return { players: rows.length, teams: teams.length };
 }
 
 async function scoreTeam(tx: PostgresExecutor, teamId: string, gameweekId: string, at: string): Promise<void> {
+  await tx.one('select id from fantasy_teams where id=$1 for update', [teamId]);
   const lineup = await tx.one<{ captain_player_id: string; vice_captain_player_id: string }>(
     'select captain_player_id,vice_captain_player_id from lineups where fantasy_team_id=$1 and gameweek_id=$2',
     [teamId, gameweekId]);
   const activeChip = await tx.maybeOne<{ chip_id: string }>(
-    'select chip_id from team_chips where fantasy_team_id=$1 and active_gameweek_id=$2', [teamId, gameweekId]);
+    `select chip_id from team_chips where fantasy_team_id=$1
+      and (active_gameweek_id=$2 or used_gameweek_id=$2) and chip_id in ('triple_cap','bench_boost')`, [teamId, gameweekId]);
   const includeBench = activeChip?.chip_id === 'bench_boost';
   const points = await tx.query<{ player_id: string; points: string | number; participated: string | number }>(`select lp.player_id,
     coalesce(sum(pfp.total_points),0) as points,coalesce(max(pfp.participation_points),0) as participated
     from lineup_players lp left join player_fantasy_points pfp on pfp.player_id=lp.player_id and pfp.gameweek_id=lp.gameweek_id
     where lp.fantasy_team_id=$1 and lp.gameweek_id=$2 and (lp.role='STARTER' or $3::boolean)
-    group by lp.player_id`, [teamId, gameweekId, includeBench]);
+    group by lp.player_id order by lp.player_id`, [teamId, gameweekId, includeBench]);
   const playerPoints = points.reduce((sum, row) => sum + Number(row.points), 0);
   const captain = points.find(row => row.player_id === lineup.captain_player_id);
   const vice = points.find(row => row.player_id === lineup.vice_captain_player_id);
@@ -89,10 +99,14 @@ async function scoreTeam(tx: PostgresExecutor, teamId: string, gameweekId: strin
     captain_bonus=excluded.captain_bonus,transfer_penalty=excluded.transfer_penalty,total_points=excluded.total_points,
     input_hash=excluded.input_hash,calculation_version=excluded.calculation_version,calculated_at=excluded.calculated_at`,
   [teamId, gameweekId, playerPoints, captainBonus, penalty, total, hash, SCORING_VERSION, at]);
-  await tx.execute(`update fantasy_teams set gameweek_points=$1,
-    total_points=(select coalesce(sum(total_points),0) from team_gameweek_scores where fantasy_team_id=$2),
-    free_transfers=case when $3::boolean=false then least(2,free_transfers+1) else free_transfers end,
-    transfer_penalty_points=0,updated_at=$4 where id=$2`, [total, teamId, existed, at]);
+  await tx.execute(`update fantasy_teams set gameweek_points=(select s.total_points from team_gameweek_scores s
+    join gameweeks gw on gw.id=s.gameweek_id where s.fantasy_team_id=$1 order by gw.week_number desc limit 1),
+    total_points=(select coalesce(sum(total_points),0) from team_gameweek_scores where fantasy_team_id=$1),
+    free_transfers=case when $2::boolean=false then least(2,free_transfers+1) else free_transfers end,
+    transfer_penalty_points=case when $2::boolean=false then coalesce((select sum(t.points_cost)
+      from transfers t join gameweeks gw on gw.id=t.gameweek_id where t.fantasy_team_id=$1
+        and gw.week_number > (select week_number from gameweeks where id=$3)), 0)
+      else transfer_penalty_points end,updated_at=$4 where id=$1`, [teamId, existed, gameweekId, at]);
   await tx.execute(`update team_chips set used_gameweek_id=$1,active_gameweek_id=null
     where fantasy_team_id=$2 and active_gameweek_id=$1`, [gameweekId, teamId]);
 }

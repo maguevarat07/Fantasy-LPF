@@ -5,6 +5,7 @@ import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { createPostgresDatabase, type PostgresDatabase } from './client.js';
+import { recalculateGameweekPostgres } from './economy.js';
 import { isolatedPostgresTestUrl } from './testIsolation.js';
 
 const testUrl = isolatedPostgresTestUrl();
@@ -41,6 +42,7 @@ async function createManager(name: string) {
   await agent.post('/api/auth/register').send({
     email: `${name}@example.test`, username: name, password: 'correct horse battery staple', managerName: name,
   }).expect(201);
+  await agent.get('/api/admin/overview').expect(404);
   const response = await agent.post('/api/onboarding').send({ ...lineup, teamName: `QA ${name}` }).expect(201);
   return { agent, teamId: response.body.team.id as string };
 }
@@ -68,6 +70,8 @@ describe.skipIf(!testUrl)('transferencias contra PostgreSQL real en esquema aisl
     // Preserve production while exercising the same policy definitions inside
     // this disposable QA schema. All explicit public table references are scoped.
     await db.execute(rlsMigration.replaceAll('public.', `"${schema}".`));
+    await db.execute((await readFile('supabase/migrations/202609190002_durable_pipeline.sql', 'utf8')).replaceAll('public.', `"${schema}".`));
+    await db.execute(await readFile('supabase/migrations/202612110001_auth_rate_limits.sql', 'utf8'));
     await db.execute(`grant usage on schema "${schema}" to fantasy_lpf_app`);
   }, 120_000);
 
@@ -183,6 +187,99 @@ describe.skipIf(!testUrl)('transferencias contra PostgreSQL real en esquema aisl
     expect(chipBatch.body.transfer.pointsCost).toBe(0);
     expect(chipBatch.body.team.freeTransfers).toBe(1);
     expect((await db.one<{ wildcard_used: boolean }>('select wildcard_used from transfers where id=$1', [chipBatch.body.transfer.id])).wildcard_used).toBe(true);
+  }, 120_000);
+
+  it('serializa dos fichajes independientes y solo gasta un gratuito en dos conexiones', async () => {
+    const manager = await createManager('concurrente');
+    const secondDb = createPostgresDatabase({ url: testUrl!, maxConnections: 1 });
+    try {
+      await secondDb.execute(`set search_path to "${schema}", public`);
+      expect((await secondDb.one<{ name: string }>('select current_schema() as name')).name).toBe(schema);
+      const second = request.agent(createApp({ postgresDb: secondDb, secureCookies: false }));
+      await second.post('/api/auth/login').send({
+        email: 'concurrente@example.test', password: 'correct horse battery staple',
+      }).expect(200);
+      const { tournamentId, gameweekId } = lineup;
+      const [a, b] = await Promise.all([
+        manager.agent.post('/api/transfers').send({ tournamentId, gameweekId,
+          items: [{ playerOutId: 'def-5', playerInId: 'def-6' }] }).expect(201),
+        second.post('/api/transfers').send({ tournamentId, gameweekId,
+          items: [{ playerOutId: 'mid-4', playerInId: 'mid-6' }] }).expect(201),
+      ]);
+      expect([a.body.transfer.pointsCost, b.body.transfer.pointsCost].sort()).toEqual([0, 4]);
+      expect(await db.one('select free_transfers,transfer_penalty_points from fantasy_teams where id=$1', [manager.teamId]))
+        .toEqual({ free_transfers: 0, transfer_penalty_points: 4 });
+    } finally {
+      await secondDb.close();
+    }
+  }, 120_000);
+
+  it('rechaza una transferencia que supera el cierre mientras espera el bloqueo del equipo', async () => {
+    const manager = await createManager('cierre');
+    const { pid } = await db.one<{ pid: number }>('select pg_backend_pid() as pid');
+    const before = await teamMoney(manager.teamId);
+    const transfer = await admin.begin(async tx => {
+      await tx.unsafe(`select id from "${schema}".fantasy_teams where id=$1 for update`, [manager.teamId]);
+      const response = manager.agent.post('/api/transfers').send({
+        tournamentId: lineup.tournamentId, gameweekId: lineup.gameweekId,
+        items: [{ playerOutId: 'def-5', playerInId: 'def-6' }],
+      }).then(result => result);
+      const expiresAt = Date.now() + 5_000;
+      let blocked = false;
+      while (!blocked && Date.now() < expiresAt) {
+        const [wait] = await tx.unsafe<{ blocked: boolean }[]>(
+          'select cardinality(pg_blocking_pids($1)) > 0 as blocked', [pid]);
+        blocked = wait.blocked;
+        if (!blocked) await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      await tx.unsafe(`update "${schema}".gameweeks set status='LOCKED' where id='qa-gw-1'`);
+      // Return a wrapper so the transaction can commit before awaiting the HTTP result.
+      return { response, blocked };
+    });
+    const response = await transfer.response;
+    expect(transfer.blocked).toBe(true);
+    expect(response.status).toBe(409);
+    expect(response.body.error.code).toBe('DEADLINE_PASSED');
+    expect(await teamMoney(manager.teamId)).toEqual(before);
+    expect((await db.one<{ count: number }>('select count(*)::int as count from transfers')).count).toBe(0);
+  }, 120_000);
+
+  it('recalcula ambos comodines y cambia los puntos de jornada al reasignar un partido', async () => {
+    const manager = await createManager('scoring');
+    const teamId = manager.teamId;
+    await db.execute("update gameweeks set status='FINISHED' where id='qa-gw-1'");
+    await db.execute(`insert into gameweeks(id,tournament_id,week_number,name,deadline_at,status)
+      values('qa-gw-2','qa-tournament',2,'QA 2',now(),'FINISHED')`);
+    await db.execute(`insert into lineups(fantasy_team_id,gameweek_id,formation,captain_player_id,vice_captain_player_id,submitted_at)
+      select fantasy_team_id,'qa-gw-2',formation,captain_player_id,vice_captain_player_id,submitted_at
+      from lineups where fantasy_team_id=$1 and gameweek_id='qa-gw-1'`, [teamId]);
+    await db.execute(`insert into lineup_players(fantasy_team_id,gameweek_id,player_id,role,slot)
+      select fantasy_team_id,'qa-gw-2',player_id,role,slot from lineup_players
+      where fantasy_team_id=$1 and gameweek_id='qa-gw-1'`, [teamId]);
+    await db.execute(`insert into team_chips(fantasy_team_id,chip_id,active_gameweek_id)
+      values($1,'triple_cap','qa-gw-1'),($1,'bench_boost','qa-gw-2')
+      on conflict(fantasy_team_id,chip_id) do update set active_gameweek_id=excluded.active_gameweek_id`, [teamId]);
+    await db.execute(`insert into matches(id,home_club_name,away_club_name,home_score,away_score,
+        created_at,updated_at,gameweek_id,score_status)
+      values('qa-moving','Casa','Visita',1,1,now(),now(),'qa-gw-1','CONFIRMED'),
+        ('qa-bench','Casa','Visita',1,1,now(),now(),'qa-gw-2','CONFIRMED')`);
+    await db.execute(`insert into player_match_stats(player_id,match_id,source,starter,goals,source_url,external_id,updated_at)
+      values('fwd-1','qa-moving','LPF',true,1,'https://qa.invalid','moving',now()),
+        ('def-5','qa-bench','LPF',true,0,'https://qa.invalid','bench',now())`);
+    const points = () => db.query('select gameweek_id,total_points from team_gameweek_scores order by gameweek_id');
+    for (const gameweekId of ['qa-gw-1','qa-gw-2','qa-gw-1','qa-gw-2']) {
+      await recalculateGameweekPostgres(db, gameweekId);
+    }
+    expect(await points()).toEqual([
+      { gameweek_id: 'qa-gw-1', total_points: 15 }, { gameweek_id: 'qa-gw-2', total_points: 1 },
+    ]);
+    await db.execute("update matches set gameweek_id='qa-gw-2' where id='qa-moving'");
+    await recalculateGameweekPostgres(db, 'qa-gw-2');
+    expect(await points()).toEqual([
+      { gameweek_id: 'qa-gw-1', total_points: 0 }, { gameweek_id: 'qa-gw-2', total_points: 11 },
+    ]);
+    expect(await db.query("select gameweek_id from player_fantasy_points where match_id='qa-moving'"))
+      .toEqual([{ gameweek_id: 'qa-gw-2' }]);
   }, 120_000);
 
   it('revierte una falla después de insertar la transferencia y respeta el deadline', async () => {

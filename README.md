@@ -4,7 +4,7 @@ Aplicación multiusuario con frontend React, API Express y base persistente SQLi
 
 ## Uso local
 
-Requiere Node.js 20 o posterior.
+Requiere Node.js 22, según la versión declarada en `package.json`.
 
 ```bash
 npm ci
@@ -15,6 +15,12 @@ npm run dev
 Durante desarrollo el frontend se abre en `http://localhost:3000` y la API en `http://localhost:3001`. Para uso local compilado, ejecuta `npm run build` y luego `npm start`; Express sirve la aplicación y la API en `http://localhost:3001`.
 
 Cada usuario tiene un único Fantasy Team por torneo. Ese mismo equipo puede pertenecer a varias ligas privadas, y los endpoints verifican la sesión y la propiedad del equipo antes de leer o modificar datos. Los cambios de alineación, fichajes y comodines respetan el deadline guardado por el servidor; si falta una jornada oficial, la operación se rechaza.
+
+Si confirmas un fichaje antes de guardar el XI de la jornada, el servidor toma la última alineación de esa jornada o de una anterior, aplica los cambios y guarda el XI resultante. Un jugador dado de baja permanece visible en tu plantilla hasta que lo vendas. Puedes reemplazarlo aunque queden otras bajas, y cada incorporación debe estar activa en el torneo.
+
+Aplica `202612110001_auth_rate_limits.sql` junto con las migraciones base, de RLS y del pipeline antes de arrancar la API PostgreSQL de esta versión. El login usa su propio limitador persistente y funciona sin la migración del panel administrativo. El panel requiere su configuración y su migración propias.
+
+El acceso opcional con cuenta demo requiere la migración administrativa para verificar que la cuenta seleccionada carezca de privilegios de administrador.
 
 ## Datos LPF
 
@@ -35,6 +41,8 @@ El worker periódico se habilita con `ENABLE_DATA_SYNC=true`; `DATA_SYNC_INTERVA
 ## Market Momentum
 
 La demanda del mercado es una señal opcional y secundaria. Se activa únicamente con `MARKET_MOMENTUM_ENABLED=true`; apagada, el motor deportivo funciona igual y registra momentum cero. Cuenta solo fichajes confirmados originados por usuarios, excluye operaciones iniciales, banca, seeds, tests, administración y reversiones. Los movimientos con Comodín pesan 25%.
+
+El flag se usa en el cálculo local con SQLite. El cálculo en PostgreSQL mantiene Market Momentum desactivado incluso con ese flag presente. Así los precios de producción siguen dependiendo de las métricas deportivas hasta validar la paridad del cálculo de demanda.
 
 La señal usa `(entradas ponderadas - salidas ponderadas) / equipos activos`. Solo cuentan equipos completos de 15 jugadores. Con menos de 50 equipos activos su peso es cero; entre 50 y 100 escala linealmente y desde 100 alcanza fuerza completa, siempre sujeto a un mínimo de 100 items válidos en 24 horas. Su presión queda limitada a ±$0.1M y nunca modifica el `fairPrice` deportivo.
 

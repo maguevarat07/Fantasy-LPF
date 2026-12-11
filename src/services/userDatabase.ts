@@ -1,6 +1,7 @@
-import type { UserAccountData, UserProfile, FantasyTeam, TransferHistoryRecord, BoosterChip, LeagueMember, Formation, ChipId } from '../types/fantasy';
+import type { UserAccountData, UserProfile, FantasyTeam, TransferHistoryRecord, BoosterChip, LeagueMember, Formation, ChipId, Player } from '../types/fantasy';
 import type { AuthUser } from './authService';
 import { api, jsonBody } from './apiClient';
+import { getClubBranding } from '../data/assets';
 
 export const DEFAULT_USER_ID = '';
 
@@ -14,7 +15,9 @@ const DEFAULT_BOOSTERS: BoosterChip[] = [
 type ApiTeam = {
   id: string; tournamentId: string; name: string; formation: Formation; bankCents: number;
   totalPoints: number; gameweekPoints: number; freeTransfers: number; transferPenaltyPoints: number;
-  squad: Array<{ id: string; currentPriceCents?: number | null; purchasePriceCents?: number | null;
+  squad: Array<{ id: string; name: string; displayName?: string | null; clubId: string; clubName?: string | null;
+    clubCode?: string | null; position: Player['position']; status: Player['status']; imageUrl?: string | null; shirtNumber?: number | null;
+    currentPriceCents?: number | null; purchasePriceCents?: number | null;
     sellingPriceCents?: number | null; priceChangeCents?: number | null;
     profitLossCents?: number | null; purchaseGameweekId?: string | null }>;
   economy?: { currentMarketValueCents: number; sellingSquadValueCents: number;
@@ -55,6 +58,18 @@ function applyApiTeam(account: UserAccountData, value: ApiTeam): UserAccountData
   const bench = lineupPlayers.filter(player => player.role === 'BENCH').sort((a, b) => a.slot - b.slot).map(player => player.playerId);
   return {
     ...account,
+    ownedPlayers: value.squad.map(player => {
+      const price = (player.currentPriceCents ?? player.purchasePriceCents ?? 0) / 100_000_000;
+      const clubName = player.clubName || 'Club sin resolver';
+      return {
+        id: player.id, name: player.name, displayName: player.displayName || player.name,
+        clubId: player.clubId, clubName, clubCode: getClubBranding(clubName, player.clubCode ?? '').code,
+        position: player.position, status: player.status, price, currentPrice: price,
+        shirtNumber: player.shirtNumber ?? 0, imageUrl: player.imageUrl || '/player-placeholder.svg',
+        totalPoints: 0, recentForm: 0, lastGwPoints: 0, goals: 0, assists: 0, cleanSheets: 0,
+        yellowCards: 0, redCards: 0, ownGoals: 0, matchesPlayed: 0, nextOpponent: 'Por confirmar', nextFdr: 3, historyLast5: [],
+      };
+    }),
     ownedPlayerEconomy: Object.fromEntries(value.squad.map(player => [player.id, {
       playerId: player.id,
       currentPrice: player.currentPriceCents == null ? undefined : player.currentPriceCents / 100_000_000,
@@ -98,12 +113,13 @@ class UserDatabaseService {
       Boolean(this.account.squad.captainId) && Boolean(this.account.squad.viceCaptainId);
   }
 
-  async loadUserAccount(user: AuthUser, tournamentId: string, gameweekId?: string): Promise<UserAccountData> {
+  async loadUserAccount(user: AuthUser, tournamentId: string, gameweekId?: string, signal?: AbortSignal): Promise<UserAccountData> {
     this.tournamentId = tournamentId;
     let account = createNewUserAccount(user);
     const query = new URLSearchParams({ tournamentId });
     if (gameweekId) query.set('gameweekId', gameweekId);
-    const response = await api<{ team: ApiTeam | null }>(`/team?${query}`);
+    const response = await api<{ team: ApiTeam | null }>(`/team?${query}`, { signal });
+    signal?.throwIfAborted();
     if (response.team) account = applyApiTeam(account, response.team);
     this.account = account;
     return account;
@@ -128,13 +144,15 @@ class UserDatabaseService {
     await api('/onboarding/draft', { method: 'PUT', ...jsonBody(value) });
   }
 
-  async loadGameState(tournamentId: string, gameweekId?: string): Promise<UserAccountData> {
+  async loadGameState(tournamentId: string, gameweekId?: string, signal?: AbortSignal): Promise<UserAccountData> {
     if (!this.account) throw new Error('Cuenta no cargada.');
     const query = new URLSearchParams({ tournamentId });
     if (gameweekId) query.set('gameweekId', gameweekId);
     const response = await api<{ chips: Array<{ chipId: ChipId; unlockedAt: string | null; activeGameweekId: string | null; usedGameweekId: string | null }>;
-      rewards: { masteryXp: number; tacticalCoins: number } }>(`/game-state?${query}`);
-    const active = response.chips.find(chip => chip.activeGameweekId)?.chipId ?? null;
+      rewards: { masteryXp: number; tacticalCoins: number } }>(`/game-state?${query}`, { signal });
+    signal?.throwIfAborted();
+    const active = response.chips.find(chip => chip.activeGameweekId &&
+      (!gameweekId || gameweekId === 'current' || chip.activeGameweekId === gameweekId))?.chipId ?? null;
     this.account = { ...this.account, squad: { ...this.account.squad,
       activeChip: active, comodinAvailable: !response.chips.some(chip => chip.chipId === 'wildcard' && chip.usedGameweekId),
       comodinActiveInGw: active === 'wildcard', tripleCaptainActiveInGw: active === 'triple_cap',

@@ -15,7 +15,7 @@ export interface PipelineQueueMessage {
 interface QueueRecord extends Record<string, unknown> {
   msg_id: string;
   read_ct: string;
-  message: PipelineQueueMessage;
+  message: unknown;
 }
 
 export interface QueueWorkerResult {
@@ -24,6 +24,18 @@ export interface QueueWorkerResult {
   stage: string | null;
   archived: boolean;
   nextStage: QueueStage | null;
+  discardReason?: 'INVALID_MESSAGE' | 'RUN_NOT_FOUND';
+}
+
+async function archiveDiscardedMessage(
+  db: PostgresDatabase, name: string, messageId: string, runId: string | null,
+  reason: NonNullable<QueueWorkerResult['discardReason']>,
+): Promise<QueueWorkerResult> {
+  const { archived } = await db.one<{ archived: boolean }>(
+    'select pgmq.archive($1,$2::bigint) as archived', [name, messageId]);
+  if (!archived) throw new Error('No se pudo archivar el mensaje descartado.');
+  console.warn('Pipeline queue message discarded', { name, messageId, runId, reason });
+  return { messageId, runId, stage: null, archived: true, nextStage: null, discardReason: reason };
 }
 
 function queueName(value: string): string {
@@ -76,10 +88,15 @@ export async function consumePipelineQueueMessage(
   const rows = await db.query<QueueRecord>('select * from pgmq.read($1,540,1)', [safeName]);
   const record = rows[0];
   if (!record) return { messageId: null, runId: null, stage: null, archived: false, nextStage: null };
-  const message = queueMessage(record.message);
+  let message: PipelineQueueMessage;
+  try {
+    message = queueMessage(record.message);
+  } catch {
+    return archiveDiscardedMessage(db, safeName, record.msg_id, null, 'INVALID_MESSAGE');
+  }
   const run = await db.maybeOne<{ stage: Parameters<typeof nextPipelineStage>[0]; next_retry_at: string | null }>(
     'select stage,next_retry_at from pipeline_runs where id=$1', [message.runId]);
-  if (!run) throw new Error(`No existe el run ${message.runId} del mensaje ${record.msg_id}.`);
+  if (!run) return archiveDiscardedMessage(db, safeName, record.msg_id, message.runId, 'RUN_NOT_FOUND');
   const pending = nextPipelineStage(run.stage);
   if (pending !== message.stage) {
     await enqueueNext(db, safeName, record.msg_id, message, pending, message.attempt);

@@ -566,6 +566,9 @@ const MIGRATIONS: readonly string[] = [
   CREATE TABLE IF NOT EXISTS pipeline_runs (id TEXT PRIMARY KEY, stage TEXT NOT NULL, quality_status TEXT NOT NULL,
     started_at TEXT NOT NULL, finished_at TEXT, scoring_status TEXT NOT NULL, pricing_status TEXT NOT NULL);
   `,
+  `
+  CREATE TABLE auth_rate_limits (bucket TEXT PRIMARY KEY, attempts INTEGER NOT NULL, reset_at TEXT NOT NULL);
+  `,
 ];
 
 export interface OpenDatabaseOptions {
