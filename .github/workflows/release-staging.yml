@@ -1,0 +1,92 @@
+name: Release staging
+
+on:
+  push:
+    branches:
+      - 'release/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-node22:
+    name: Linux / Node.js 22
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: fantasy_lpf_ci_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Clean install
+        run: |
+          node --version
+          npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+      - name: Prepare isolated PostgreSQL and PGMQ
+        env:
+          CONTAINER_ID: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 \
+            https://raw.githubusercontent.com/pgmq/pgmq/v1.10.0/pgmq-extension/pgmq.control \
+            -o "$RUNNER_TEMP/pgmq.control"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://raw.githubusercontent.com/pgmq/pgmq/v1.10.0/pgmq-extension/sql/pgmq.sql \
+            -o "$RUNNER_TEMP/pgmq--1.10.0.sql"
+          printf '%s  %s\n' \
+            '4b5c10c89a30e8b89eb24dce92e50ca69ed7dcf21b542c83e503fa7541ad486a' "$RUNNER_TEMP/pgmq.control" \
+            'a2b16e8fc95d4703370d009d44ce394210ad5965ebf8c0b071f00adc8d8db669' "$RUNNER_TEMP/pgmq--1.10.0.sql" | sha256sum --check
+          extension_dir="$(docker exec "$CONTAINER_ID" psql -At -U postgres \
+            -c "SELECT setting FROM pg_config WHERE name='SHAREDIR'")/extension"
+          docker cp "$RUNNER_TEMP/pgmq.control" "$CONTAINER_ID:$extension_dir/pgmq.control"
+          docker cp "$RUNNER_TEMP/pgmq--1.10.0.sql" "$CONTAINER_ID:$extension_dir/pgmq--1.10.0.sql"
+          docker exec "$CONTAINER_ID" psql -v ON_ERROR_STOP=1 -U postgres \
+            -c 'CREATE ROLE anon NOLOGIN; CREATE ROLE authenticated NOLOGIN; CREATE EXTENSION pgmq;'
+      - name: Tests including PostgreSQL, RLS and PGMQ
+        env:
+          POSTGRES_TEST_URL: postgres://postgres:fantasy_lpf_ci_only@127.0.0.1:5432/postgres
+          POSTGRES_TEST_ISOLATED: 'true'
+          POSTGRES_TEST_ALLOW_NO_CRON: 'true'
+        run: npm test -- --no-file-parallelism
+      - name: Final product exam
+        run: |
+          export DATABASE_PATH="$RUNNER_TEMP/fantasy-lpf-release-exam.sqlite"
+          node --import tsx scripts/seed-release-exam.ts "$DATABASE_PATH"
+          npm run test:final
+      - name: Production dependency audit
+        run: |
+          npm audit --omit=dev --audit-level=high --json > "$RUNNER_TEMP/npm-audit.json"
+          node --input-type=module - "$RUNNER_TEMP/npm-audit.json" <<'JS'
+          import { readFileSync } from 'node:fs';
+          const result = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+          const counts = result.metadata.vulnerabilities;
+          const allowed = new Set(['cheerio', 'cheerio-select', 'css-select', 'css-what']);
+          console.log(JSON.stringify(counts));
+          if (counts.total > 4 || counts.high || counts.critical ||
+              Object.keys(result.vulnerabilities).some(name => !allowed.has(name))) {
+            process.exitCode = 1;
+          }
+          JS
